@@ -1,0 +1,6 @@
+{"orderId": "ORD-3001", "custEmail": "kabir@example.com", "region": "NORTH", "productName": "Noise Cancelling Headphones", "quantity": 1, "unitPrice": 199.0, "orderTs": "2026-12-09T10:10:45Z", "sourceFormat": "json"}
+{"orderId": "ORD-3002", "custEmail": "ananya@example.com", "region": "WEST", "productName": "Desk Mat", "quantity": 3, "unitPrice": 18.0, "orderTs": "2026-12-09T10:10:45Z", "sourceFormat": "json"}
+{"orderId": "ORD-3001", "custEmail": "kabir@example.com", "region": "NORTH", "productName": "Noise Cancelling Headphones", "quantity": 1, "unitPrice": 199.0, "orderTs": "2026-12-09T10:10:45Z", "sourceFormat": "json"}
+{"orderId": "ORD-3003", "custEmail": "vikram@example.com", "region": "SOUTH", "productName": "Ergonomic Chair", "quantity": 1, "unitPrice": 350.0, "orderTs": "2026-12-09T09:50:45Z", "sourceFormat": "json"}
+{"orderId": "ORD-3004", "custEmail": "no-at-symbol", "region": "EAST", "productName": "HDMI Cable", "quantity": -2, "unitPrice": 12.0, "orderTs": "2026-12-09T10:10:45Z", "sourceFormat": "json"}
+{"orderId": "ORD-3005", "corrupted_json_payload": missing_quotes
