@@ -1,15 +1,38 @@
-﻿import json
+﻿# This Python script generates sample datasets for GCP cloud-native Platform.
+# Google cloud-native is a way to build and run apps from the start for Google Cloud using small parts, and containers.
+
+# json converts Python Dictionaries into JSON strings.
+import json
+
+# os creates directories and handles operating-system operations.
 import os
+
+# datetime generates current timestamps
+# timedelta calculates a timestamp 20 minutes in the past
+# timezone allows timestamps to be generated in UTC.
 from datetime import datetime, timedelta, timezone
+
+# Creates Avro files
 import fastavro
+
+# Creates DataFrames and write Parquet files
 import pandas as pd
 
+# Creates a folder named data if it doesn't exist and prevents an error if the folder already exists.
 os.makedirs("data", exist_ok=True)
+
+# Gets the current date and time
 now = datetime.now(timezone.utc)
+
+# Converts the current timestamp into a standard date-time string
 ts_now = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+# Creates a timestamp 20 minutes earlier than the current time to simulate a late-arriving event.
+# A late-arriving event is an event that reaches the pipeline later than expected, even though its event timestamp belongs to an earlier period.
 ts_late = (now - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 # 1. Batch Parquet Records (2 valid, 1 duplicate, 1 malformed)
+# This section creates sample batch order records.
 parquet_records = [
     {
         "orderId": "ORD-1001",
@@ -55,6 +78,9 @@ parquet_records = [
     },
 ]
 
+# Converts the Python records into a Pandas DataFrameand saves the DataFrame in Parquet format and prevents Pandas from adding an unnecessary index column.
+# Parquet is a columnar storage file format commonly used in data engineering and analytics. 
+# It stores data by columns rather than storing complete rows together which makes it useful for analytical queries that real selected columns.
 pd.DataFrame(parquet_records).to_parquet("data/orders_batch.parquet", index=False)
 
 # 2. Batch Avro Records (2 valid, 1 duplicate, 1 malformed)
@@ -120,10 +146,15 @@ avro_schema = {
     ],
 }
 
+# open() creates the Avro file.
+# "wb" means write in binary mode.
+# fastavro.writer() writes the records using the defined schema.
+# Avro is a row-oriented serialization format. It is useful for data exchange and systems where a defined schema is important.
 with open("data/orders_batch.avro", "wb") as f:
     fastavro.writer(f, avro_schema, avro_records)
 
 # 3. Streaming JSONL Events (valid, duplicate, late-arriving, invalid values, corrupted JSON)
+# JSONL means JSON Lines. Unilke a regular JSON array, each line contains one independent JSON object.
 stream_events = [
     {
         "orderId": "ORD-3001",
