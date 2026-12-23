@@ -128,9 +128,9 @@ JOB_NAME="orders-streaming-pipeline-$(date +%Y%m%d-%H%M%S)"
 
 python src/dataflow_pipeline/pipeline.py \
     --mode cloud \
-    --subscription="projects/$PROJECT_ID/subscriptions/$SUBSCRIPTION_NAME" \
-    --output-table="$PROJECT_ID:$DATASET_NAME.$OUTPUT_TABLE" \
-    --error-table="$PROJECT_ID:$DATASET_NAME.$ERROR_TABLE" \
+    --input_subscription="projects/$PROJECT_ID/subscriptions/$SUBSCRIPTION_NAME" \
+    --output_table="$PROJECT_ID:$DATASET_NAME.$OUTPUT_TABLE" \
+    --error_table="$PROJECT_ID:$DATASET_NAME.$ERROR_TABLE" \
     --runner=DataflowRunner \
     --project="$PROJECT_ID" \
     --region="$REGION" \
