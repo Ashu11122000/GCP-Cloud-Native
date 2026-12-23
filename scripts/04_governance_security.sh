@@ -3,10 +3,7 @@
 
 set -e
 
-# ==========================================
 # 1. GCP CONFIGURATION
-# ==========================================
-
 PROJECT_ID="bigquery-practice-lab"
 REGION="us-central1"
 
@@ -17,10 +14,7 @@ echo "Starting governance and security setup..."
 
 gcloud config set project "$PROJECT_ID"
 
-# ==========================================
 # 2. REQUIRED SERVICE ACCOUNTS
-# ==========================================
-
 # Set these environment variables before running.
 # Do not assume these are your actual service accounts.
 
@@ -39,10 +33,7 @@ if [ -z "$RLS_USER_EMAIL" ]; then
     exit 1
 fi
 
-# ==========================================
 # 3. CLOUD RUN IAM PERMISSION
-# ==========================================
-
 echo "Granting Pub/Sub publishing permission to Cloud Run..."
 
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
@@ -50,10 +41,7 @@ gcloud projects add-iam-policy-binding "$PROJECT_ID" \
     --role="roles/pubsub.publisher" \
     --quiet
 
-# ==========================================
 # 4. DATAFLOW IAM PERMISSIONS
-# ==========================================
-
 echo "Granting Dataflow worker permissions..."
 
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
@@ -76,20 +64,14 @@ gcloud projects add-iam-policy-binding "$PROJECT_ID" \
     --role="roles/storage.objectAdmin" \
     --quiet
 
-# ==========================================
 # 5. CHECK BIGQUERY TABLE
-# ==========================================
-
 echo "Checking processed orders table..."
 
 bq --project_id="$PROJECT_ID" \
     --location="$REGION" \
     show "$PROJECT_ID:$DATASET_NAME.$TABLE_NAME"
 
-# ==========================================
 # 6. CREATE ROW-LEVEL SECURITY POLICY
-# ==========================================
-
 echo "Creating BigQuery row-level security policy..."
 
 bq query \
@@ -103,12 +85,9 @@ bq query \
     FILTER USING (region = 'West');
     "
 
-echo "Row-level security policy created."
+echo "Row-level security policy created"
 
-# ==========================================
 # 7. VERIFY ROW-LEVEL SECURITY POLICY
-# ==========================================
-
 echo "Checking row-level security policy..."
 
 bq query \

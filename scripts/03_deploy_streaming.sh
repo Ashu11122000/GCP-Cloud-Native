@@ -3,10 +3,7 @@
 
 set -e
 
-# ==========================================
 # 1. GCP CONFIGURATION
-# ==========================================
-
 PROJECT_ID="bigquery-practice-lab"
 REGION="us-central1"
 
@@ -27,10 +24,7 @@ echo "Starting streaming deployment..."
 
 gcloud config set project "$PROJECT_ID"
 
-# ==========================================
 # 2. CHECK REQUIRED FILES
-# ==========================================
-
 if [ ! -f "requirements.txt" ]; then
     echo "ERROR: Root requirements.txt not found."
     exit 1
@@ -51,10 +45,7 @@ if [ ! -f "src/dataflow_pipeline/pipeline.py" ]; then
     exit 1
 fi
 
-# ==========================================
 # 3. CHECK PUB/SUB TOPIC AND SUBSCRIPTION
-# ==========================================
-
 echo "Checking Pub/Sub topic..."
 
 if ! gcloud pubsub topics describe "$TOPIC_NAME" \
@@ -74,10 +65,7 @@ if ! gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME" \
         --project="$PROJECT_ID"
 fi
 
-# ==========================================
 # 4. CREATE ARTIFACT REGISTRY REPOSITORY
-# ==========================================
-
 echo "Checking Artifact Registry repository..."
 
 if ! gcloud artifacts repositories describe "$REPOSITORY_NAME" \
@@ -91,10 +79,7 @@ if ! gcloud artifacts repositories describe "$REPOSITORY_NAME" \
         --project="$PROJECT_ID"
 fi
 
-# ==========================================
 # 5. BUILD CLOUD RUN DOCKER IMAGE
-# ==========================================
-
 echo "Configuring Docker authentication..."
 
 gcloud auth configure-docker \
@@ -109,18 +94,12 @@ docker build \
     -t "$IMAGE_URI" \
     .
 
-# ==========================================
 # 6. PUSH IMAGE TO ARTIFACT REGISTRY
-# ==========================================
-
 echo "Pushing Docker image..."
 
 docker push "$IMAGE_URI"
 
-# ==========================================
 # 7. DEPLOY CLOUD RUN SERVICE
-# ==========================================
-
 echo "Deploying Cloud Run producer..."
 
 gcloud run deploy "$SERVICE_NAME" \
@@ -132,10 +111,7 @@ gcloud run deploy "$SERVICE_NAME" \
     --set-env-vars="GCP_PROJECT_ID=$PROJECT_ID,PUBSUB_TOPIC_ID=$TOPIC_NAME,ENABLE_PUBSUB=true" \
     --max-instances=3
 
-# ==========================================
 # 8. GET CLOUD RUN SERVICE URL
-# ==========================================
-
 echo "Getting Cloud Run service URL..."
 
 SERVICE_URL=$(gcloud run services describe "$SERVICE_NAME" \
@@ -145,10 +121,7 @@ SERVICE_URL=$(gcloud run services describe "$SERVICE_NAME" \
 
 echo "Cloud Run URL: $SERVICE_URL"
 
-# ==========================================
 # 9. START DATAFLOW STREAMING PIPELINE
-# ==========================================
-
 echo "Starting Dataflow streaming pipeline..."
 
 JOB_NAME="orders-streaming-pipeline-$(date +%Y%m%d-%H%M%S)"
