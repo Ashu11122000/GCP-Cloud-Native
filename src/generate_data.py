@@ -148,6 +148,7 @@ avro_schema = {
 
 # open() creates the Avro file.
 # "wb" means write in binary mode.
+# f is a variable that represents the opened file object that holds the reference to the opened file.
 # fastavro.writer() writes the records using the defined schema.
 # Avro is a row-oriented serialization format. It is useful for data exchange and systems where a defined schema is important.
 with open("data/orders_batch.avro", "wb") as f:
