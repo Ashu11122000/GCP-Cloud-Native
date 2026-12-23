@@ -3,10 +3,7 @@
 
 set -e
 
-# ==========================================
 # 1. GCP CONFIGURATION
-# ==========================================
-
 PROJECT_ID="bigquery-practice-lab"
 REGION="us-central1"
 

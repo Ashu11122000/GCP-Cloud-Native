@@ -3,10 +3,7 @@
 
 set -e
 
-# ==========================================
 # 1. GCP CONFIGURATION
-# ==========================================
-
 PROJECT_ID="bigquery-practice-lab"
 REGION="us-central1"
 
@@ -19,10 +16,7 @@ echo "Starting batch data ingestion..."
 # Set active GCP project
 gcloud config set project "$PROJECT_ID"
 
-# ==========================================
 # 2. CHECK LOCAL FILES
-# ==========================================
-
 PARQUET_FILE="data/orders_batch.parquet"
 AVRO_FILE="data/orders_batch.avro"
 
@@ -38,10 +32,7 @@ fi
 
 echo "Both batch files found."
 
-# ==========================================
 # 3. CHECK CLOUD STORAGE BUCKET
-# ==========================================
-
 if ! gcloud storage buckets describe \
     "gs://$BUCKET_NAME" > /dev/null 2>&1; then
 
@@ -52,10 +43,7 @@ fi
 
 echo "Cloud Storage bucket verified."
 
-# ==========================================
 # 4. UPLOAD PARQUET AND AVRO FILES
-# ==========================================
-
 echo "Uploading Parquet file..."
 
 gcloud storage cp \
@@ -70,10 +58,7 @@ gcloud storage cp \
 
 echo "Batch files uploaded successfully."
 
-# ==========================================
 # 5. CREATE BIGQUERY DATASET IF REQUIRED
-# ==========================================
-
 if ! bq --project_id="$PROJECT_ID" \
     --location="$REGION" \
     show "$DATASET_NAME" > /dev/null 2>&1; then
@@ -85,10 +70,7 @@ if ! bq --project_id="$PROJECT_ID" \
         mk --dataset "$PROJECT_ID:$DATASET_NAME"
 fi
 
-# ==========================================
 # 6. LOAD PARQUET FILE INTO BIGQUERY
-# ==========================================
-
 echo "Loading Parquet data into BigQuery..."
 
 bq --project_id="$PROJECT_ID" \
@@ -100,10 +82,7 @@ bq --project_id="$PROJECT_ID" \
     "$PROJECT_ID:$DATASET_NAME.$TABLE_NAME" \
     "gs://$BUCKET_NAME/batch/orders_batch.parquet"
 
-# ==========================================
 # 7. APPEND AVRO FILE INTO BIGQUERY
-# ==========================================
-
 echo "Loading Avro data into BigQuery..."
 
 bq --project_id="$PROJECT_ID" \
@@ -114,10 +93,7 @@ bq --project_id="$PROJECT_ID" \
     "$PROJECT_ID:$DATASET_NAME.$TABLE_NAME" \
     "gs://$BUCKET_NAME/batch/orders_batch.avro"
 
-# ==========================================
 # 8. VERIFY BIGQUERY TABLE
-# ==========================================
-
 echo "Checking BigQuery staging table..."
 
 bq --project_id="$PROJECT_ID" \

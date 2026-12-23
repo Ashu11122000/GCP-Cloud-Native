@@ -1,9 +1,7 @@
 
 #!/bin/bash
 
-# ==========================================
 # 1. GCP PROJECT CONFIGURATION
-# ==========================================
 
 PROJECT_ID="bigquery-practice-lab"
 REGION="us-central1"
@@ -16,10 +14,7 @@ gcloud config set project "$PROJECT_ID"
 # Set the default region
 gcloud config set compute/region "$REGION"
 
-# ==========================================
 # 2. ENABLE REQUIRED GCP APIS
-# ==========================================
-
 echo "Enabling required GCP APIs..."
 
 gcloud services enable \
@@ -34,10 +29,7 @@ gcloud services enable \
     logging.googleapis.com \
     iam.googleapis.com
 
-# ==========================================
 # 3. VERIFY CONFIGURATION
-# ==========================================
-
 echo "Checking active GCP project..."
 
 gcloud config get-value project

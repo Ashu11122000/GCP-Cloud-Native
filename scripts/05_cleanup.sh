@@ -3,10 +3,7 @@
 
 set -e
 
-# ==========================================
 # 1. GCP CONFIGURATION
-# ==========================================
-
 PROJECT_ID="bigquery-practice-lab"
 REGION="us-central1"
 
@@ -22,10 +19,7 @@ echo "=========================================="
 
 gcloud config set project "$PROJECT_ID"
 
-# ==========================================
 # 2. STOP DATAFLOW STREAMING JOBS
-# ==========================================
-
 echo "Checking Dataflow jobs..."
 
 JOB_IDS=$(gcloud dataflow jobs list \
@@ -56,10 +50,7 @@ else
 
 fi
 
-# ==========================================
 # 3. DELETE CLOUD RUN SERVICE
-# ==========================================
-
 echo "Deleting Cloud Run service..."
 
 if gcloud run services describe "$SERVICE_NAME" \
@@ -77,10 +68,7 @@ else
 
 fi
 
-# ==========================================
 # 4. DELETE PUB/SUB SUBSCRIPTION
-# ==========================================
-
 echo "Deleting Pub/Sub subscription..."
 
 if gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME" \
@@ -96,10 +84,7 @@ else
 
 fi
 
-# ==========================================
 # 5. DELETE PUB/SUB TOPIC
-# ==========================================
-
 echo "Deleting Pub/Sub topic..."
 
 if gcloud pubsub topics describe "$TOPIC_NAME" \
@@ -115,10 +100,7 @@ else
 
 fi
 
-# ==========================================
 # 6. DELETE ARTIFACT REGISTRY REPOSITORY
-# ==========================================
-
 echo "Deleting Artifact Registry repository..."
 
 if gcloud artifacts repositories describe "$REPOSITORY_NAME" \
@@ -136,10 +118,7 @@ else
 
 fi
 
-# ==========================================
 # 7. OPTIONAL: DELETE CLOUD STORAGE BUCKET
-# ==========================================
-
 echo "Cloud Storage bucket cleanup is optional."
 
 read -r -p "Do you want to delete the GCS bucket and ALL its contents? (yes/no): " DELETE_BUCKET
@@ -170,10 +149,7 @@ else
 
 fi
 
-# ==========================================
 # 8. CLEANUP COMPLETION
-# ==========================================
-
 echo "=========================================="
 echo "GCP CLEANUP PROCESS COMPLETED"
 echo "=========================================="
