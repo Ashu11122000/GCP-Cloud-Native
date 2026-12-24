@@ -59,7 +59,7 @@
 # 1. IMPORT REQUIRED LIBRARIES
 # ============================================================
 
-# asyncio allows blocking operations to run in a worker thread.
+# asyncio is a Python library that allows program to handle multiple tasks concurrently without waiting for each task to finish before starting another.  
 import asyncio
 
 # json is used to inspect incoming JSON messages.
@@ -84,7 +84,10 @@ from google.cloud import pubsub_v1
 # ============================================================
 # 2. CONFIGURE APPLICATION LOGGING
 # ============================================================
-
+# %(asctime)s - Date and time log
+# %(levelname)s - logging security level
+# [cloud-run-producer] - Custom application Identifier
+# %(message)s - Actual log message
 logging.basicConfig(
     level=logging.INFO,
     format=(
