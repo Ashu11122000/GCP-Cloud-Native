@@ -1,0 +1,153 @@
+# ============================================================
+# FILE: orders_aspect_values.yaml
+# PROJECT: GCP Cloud-Native Data Platform
+#
+# PURPOSE:
+# Define governance metadata for the Orders data product.
+#
+# USED FOR:
+# Google Cloud Dataplex / Universal Catalog
+#
+# DATA PRODUCT:
+# Orders
+#
+# ============================================================
+
+# ------------------------------------------------------------
+# 1. BUSINESS DOMAIN
+# ------------------------------------------------------------
+
+domain: sales
+
+# ------------------------------------------------------------
+# 2. DATA PRODUCT IDENTIFICATION
+# ------------------------------------------------------------
+
+data_product: orders
+
+description: >
+  Centralized orders data product containing batch and
+  streaming order information for business analytics,
+  reporting, and operational monitoring.
+
+# ------------------------------------------------------------
+# 3. DATA CLASSIFICATION
+# ------------------------------------------------------------
+
+# Classification indicates the sensitivity of the data.
+#
+# CONFIDENTIAL is appropriate because the underlying
+# processed orders table contains customer email addresses.
+#
+# The Gold reporting view excludes customer_email.
+
+classification: confidential
+
+# ------------------------------------------------------------
+# 4. DATA FORMAT
+# ------------------------------------------------------------
+
+# Source formats used by the data product.
+#
+# PARQUET and AVRO are used for batch ingestion.
+# JSON is used for incoming streaming events.
+# BIGQUERY is the curated storage format.
+
+format:
+  - parquet
+  - avro
+  - json
+  - bigquery
+
+# ------------------------------------------------------------
+# 5. DATA PRODUCT LIFECYCLE
+# ------------------------------------------------------------
+
+lifecycle: active
+
+# ------------------------------------------------------------
+# 6. BUSINESS AREA
+# ------------------------------------------------------------
+
+business_area: order_management
+
+# ------------------------------------------------------------
+# 7. DATA SOURCES
+# ------------------------------------------------------------
+
+sources:
+  batch:
+    - cloud_storage_parquet
+    - cloud_storage_avro
+
+  streaming:
+    - cloud_run_ingestion_api
+    - pubsub_orders_topic
+
+# ------------------------------------------------------------
+# 8. DATA PROCESSING
+# ------------------------------------------------------------
+
+processing:
+  streaming_engine: dataflow
+  processing_framework: apache_beam
+  batch_processing: bigquery_sql
+
+# ------------------------------------------------------------
+# 9. STORAGE AND ANALYTICS
+# ------------------------------------------------------------
+
+storage:
+  raw_zone: bigquery.raw
+  curated_zone: bigquery.processed
+  reporting_zone: bigquery.reporting
+
+external_storage:
+  service: google_cloud_storage
+  external_table_service: biglake
+
+# ------------------------------------------------------------
+# 10. DATA GOVERNANCE
+# ------------------------------------------------------------
+
+governance:
+  data_quality:
+    validation: enabled
+    deduplication: enabled
+    error_handling: enabled
+
+  security:
+    row_level_security: enabled
+    column_level_security: planned
+    sensitive_data_inspection: google_cloud_dlp
+
+  observability:
+    logging: cloud_logging
+    lineage: enabled
+
+# ------------------------------------------------------------
+# 11. SENSITIVE DATA INFORMATION
+# ------------------------------------------------------------
+
+sensitive_data:
+  contains_pii: true
+
+  sensitive_columns:
+    - customer_email
+
+  reporting_pii_exposure: excluded
+
+  inspection_service: google_cloud_dlp
+
+# ------------------------------------------------------------
+# 12. DATA CONSUMERS
+# ------------------------------------------------------------
+
+consumers:
+  - data_engineering
+  - business_analytics
+  - reporting
+
+# ============================================================
+# END OF ORDERS ASPECT VALUES
+# ============================================================
