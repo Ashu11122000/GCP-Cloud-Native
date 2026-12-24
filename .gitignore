@@ -5,3 +5,8 @@ output/
 .env
 *.json
 !data/*.jsonl
+
+# Generated sample datasets (created by src/generate_data.py)
+data/orders_batch.avro
+data/orders_batch.parquet
+data/stream_events.jsonl
