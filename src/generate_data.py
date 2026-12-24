@@ -1,38 +1,45 @@
-﻿# This Python script generates sample datasets for GCP cloud-native Platform.
-# Google cloud-native is a way to build and run apps from the start for Google Cloud using small parts, and containers.
-
-# json converts Python Dictionaries into JSON strings.
+﻿
+# Import json to convert Python dictionaries into JSON strings.
 import json
 
-# os creates directories and handles operating-system operations.
-import os
+# Import Path to build reliable file paths independent of the terminal's current directory.
+from pathlib import Path
 
-# datetime generates current timestamps
-# timedelta calculates a timestamp 20 minutes in the past
-# timezone allows timestamps to be generated in UTC.
+# Import datetime to generate timestamps for order events.
 from datetime import datetime, timedelta, timezone
 
-# Creates Avro files
+# Import fastavro to create Avro files using a predefined schema.
 import fastavro
 
-# Creates DataFrames and write Parquet files
+# Import pandas to create DataFrames and write Parquet files.
 import pandas as pd
 
-# Creates a folder named data if it doesn't exist and prevents an error if the folder already exists.
-os.makedirs("data", exist_ok=True)
 
-# Gets the current date and time
-now = datetime.now(timezone.utc)
+# Get the root project directory (one level above the src directory).
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-# Converts the current timestamp into a standard date-time string
-ts_now = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+# Create the data directory path inside the project.
+DATA_DIR = PROJECT_ROOT / "data"
 
-# Creates a timestamp 20 minutes earlier than the current time to simulate a late-arriving event.
-# A late-arriving event is an event that reaches the pipeline later than expected, even though its event timestamp belongs to an earlier period.
-ts_late = (now - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+# Create the data directory if it does not already exist.
+DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-# 1. Batch Parquet Records (2 valid, 1 duplicate, 1 malformed)
-# This section creates sample batch order records.
+
+# Generate the current UTC timestamp without microseconds.
+now = datetime.now(timezone.utc).replace(microsecond=0)
+
+# Convert the current timestamp into ISO 8601 format with a Z suffix for UTC.
+ts_now = now.isoformat().replace("+00:00", "Z")
+
+# Generate a timestamp 20 minutes before the current timestamp.
+ts_late = (now - timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+
+
+# ---------------------------------------------------------
+# 1. BATCH DATA IN PARQUET FORMAT
+# ---------------------------------------------------------
+
+# Create four sample order records for the Parquet batch file.
 parquet_records = [
     {
         "orderId": "ORD-1001",
@@ -54,7 +61,7 @@ parquet_records = [
         "orderTs": ts_now,
         "sourceFormat": "parquet",
     },
-    # Duplicate orderId to verify idempotent deduplication
+    # Add a duplicate order ID to test duplicate detection and deduplication.
     {
         "orderId": "ORD-1001",
         "custEmail": "aarav@example.com",
@@ -65,7 +72,7 @@ parquet_records = [
         "orderTs": ts_now,
         "sourceFormat": "parquet",
     },
-    # Malformed record (bad email, negative quantity, invalid timestamp)
+    # Add invalid business data to test validation and error handling.
     {
         "orderId": "ORD-1003",
         "custEmail": "bad-email",
@@ -78,12 +85,21 @@ parquet_records = [
     },
 ]
 
-# Converts the Python records into a Pandas DataFrameand saves the DataFrame in Parquet format and prevents Pandas from adding an unnecessary index column.
-# Parquet is a columnar storage file format commonly used in data engineering and analytics. 
-# It stores data by columns rather than storing complete rows together which makes it useful for analytical queries that real selected columns.
-pd.DataFrame(parquet_records).to_parquet("data/orders_batch.parquet", index=False)
+# Define the complete path for the Parquet output file.
+parquet_file = DATA_DIR / "orders_batch.parquet"
 
-# 2. Batch Avro Records (2 valid, 1 duplicate, 1 malformed)
+# Convert the Python records into a Pandas DataFrame.
+parquet_df = pd.DataFrame(parquet_records)
+
+# Save the DataFrame in Parquet format without an unnecessary index column.
+parquet_df.to_parquet(parquet_file, index=False)
+
+
+# ---------------------------------------------------------
+# 2. BATCH DATA IN AVRO FORMAT
+# ---------------------------------------------------------
+
+# Create four sample order records for the Avro batch file.
 avro_records = [
     {
         "orderId": "ORD-2001",
@@ -105,7 +121,7 @@ avro_records = [
         "orderTs": ts_now,
         "sourceFormat": "avro",
     },
-    # Duplicate orderId across Avro batch
+    # Add a duplicate order ID to test Avro batch deduplication.
     {
         "orderId": "ORD-2001",
         "custEmail": "rohan@example.com",
@@ -116,7 +132,7 @@ avro_records = [
         "orderTs": ts_now,
         "sourceFormat": "avro",
     },
-    # Malformed record (bad email, zero unitPrice)
+    # Add invalid business values while keeping the Avro data types correct.
     {
         "orderId": "ORD-2003",
         "custEmail": "invalid_user",
@@ -129,6 +145,7 @@ avro_records = [
     },
 ]
 
+# Define the Avro schema that describes the structure and data types of each record.
 avro_schema = {
     "doc": "Batch Order Schema",
     "name": "Order",
@@ -146,16 +163,20 @@ avro_schema = {
     ],
 }
 
-# open() creates the Avro file.
-# "wb" means write in binary mode.
-# f is a variable that represents the opened file object that holds the reference to the opened file.
-# fastavro.writer() writes the records using the defined schema.
-# Avro is a row-oriented serialization format. It is useful for data exchange and systems where a defined schema is important.
-with open("data/orders_batch.avro", "wb") as f:
-    fastavro.writer(f, avro_schema, avro_records)
+# Define the complete path for the Avro output file.
+avro_file = DATA_DIR / "orders_batch.avro"
 
-# 3. Streaming JSONL Events (valid, duplicate, late-arriving, invalid values, corrupted JSON)
-# JSONL means JSON Lines. Unilke a regular JSON array, each line contains one independent JSON object.
+# Open the Avro file in binary write mode.
+with open(avro_file, "wb") as file:
+    # Write all Avro records using the previously defined schema.
+    fastavro.writer(file, avro_schema, avro_records)
+
+
+# ---------------------------------------------------------
+# 3. STREAMING DATA IN JSONL FORMAT
+# ---------------------------------------------------------
+
+# Create five valid JSON event objects for the streaming pipeline.
 stream_events = [
     {
         "orderId": "ORD-3001",
@@ -177,7 +198,7 @@ stream_events = [
         "orderTs": ts_now,
         "sourceFormat": "json",
     },
-    # Duplicate streaming event
+    # Add a duplicate event to test streaming deduplication.
     {
         "orderId": "ORD-3001",
         "custEmail": "kabir@example.com",
@@ -188,7 +209,7 @@ stream_events = [
         "orderTs": ts_now,
         "sourceFormat": "json",
     },
-    # Late-arriving event (timestamped 20 minutes in the past)
+    # Add a late-arriving event with an event timestamp 20 minutes in the past.
     {
         "orderId": "ORD-3003",
         "custEmail": "vikram@example.com",
@@ -199,7 +220,7 @@ stream_events = [
         "orderTs": ts_late,
         "sourceFormat": "json",
     },
-    # Invalid business values (bad email & negative quantity)
+    # Add invalid business values to test streaming validation.
     {
         "orderId": "ORD-3004",
         "custEmail": "no-at-symbol",
@@ -212,10 +233,43 @@ stream_events = [
     },
 ]
 
-with open("data/stream_events.jsonl", "w", encoding="utf-8") as f:
-    for event in stream_events:
-        f.write(json.dumps(event) + "\n")
-    # Raw corrupted JSON line to test JSONDecodeError logging & dead-letter routing
-    f.write('{"orderId": "ORD-3005", "corrupted_json_payload": missing_quotes\n')
+# Define the complete path for the streaming JSONL output file.
+jsonl_file = DATA_DIR / "stream_events.jsonl"
 
-print("Generated data/orders_batch.parquet, data/orders_batch.avro, and data/stream_events.jsonl")
+# Open the JSONL file in text write mode using UTF-8 encoding.
+with open(jsonl_file, "w", encoding="utf-8") as file:
+    # Process each streaming event one at a time.
+    for event in stream_events:
+        # Convert the Python dictionary into a JSON string and write one event per line.
+        file.write(json.dumps(event) + "\n")
+
+    # Add one deliberately corrupted JSON line to test JSON parsing errors.
+    file.write('{"orderId": "ORD-3005", "corrupted_json_payload": missing_quotes\n')
+
+
+# ---------------------------------------------------------
+# 4. VERIFY GENERATED FILES
+# ---------------------------------------------------------
+
+# Define the expected output files and their expected record counts.
+generated_files = {
+    "Parquet batch": (parquet_file, len(parquet_records)),
+    "Avro batch": (avro_file, len(avro_records)),
+    "Streaming JSONL": (jsonl_file, len(stream_events) + 1),
+}
+
+# Print a heading before displaying the generated file information.
+print("\n========== DATA GENERATION SUMMARY ==========")
+
+# Display the name, record count, and file size for every generated file.
+for file_name, (file_path, record_count) in generated_files.items():
+    # Get the actual file size in bytes.
+    file_size = file_path.stat().st_size
+
+    # Print the generated file information.
+    print(f"{file_name}: {file_path.name}")
+    print(f"  Expected records/lines: {record_count}")
+    print(f"  File size: {file_size} bytes")
+
+# Print a final success message after all files have been created.
+print("\nSample data generation completed successfully.")
