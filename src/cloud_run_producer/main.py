@@ -287,6 +287,7 @@ async def ingest_order(request: Request):
         parsed_payload = json.loads(raw_text)
 
         # Order events are expected to be JSON objects.
+        # isinstance() is a built-in Python function used to check whether a value belongs to a particular data type (class).
         if not isinstance(parsed_payload, dict):
 
             # Log the unexpected JSON structure.
