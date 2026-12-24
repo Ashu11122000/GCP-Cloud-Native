@@ -1,120 +1,443 @@
-﻿# Python's built-in JSON module stands for JavaScript Object Notation. 
-# It is a format used to exchange data between applications.
+﻿
+# ============================================================
+# GCP CLOUD-NATIVE DATA PLATFORM
+# FILE: src/cloud_run/main.py
+#
+# PURPOSE:
+# Implement the HTTP-based order ingestion API using FastAPI.
+#
+# RESPONSIBILITY:
+# 1. Receive order events through HTTP POST requests.
+# 2. Accept requests from a local producer or external client.
+# 3. Publish original JSON payloads to Google Cloud Pub/Sub.
+# 4. Return the Pub/Sub message ID after successful publishing.
+# 5. Provide a health endpoint for Cloud Run monitoring.
+#
+# EXECUTION MODES:
+#
+# LOCAL DRY-RUN:
+#   HTTP Client
+#       |
+#       v
+#   FastAPI
+#       |
+#       v
+#   Log received payload
+#       |
+#       v
+#   HTTP response
+#
+# CLOUD MODE:
+#   HTTP Client
+#       |
+#       v
+#   Cloud Run / FastAPI
+#       |
+#       v
+#   Pub/Sub Publisher
+#       |
+#       v
+#   Schema-bound Pub/Sub Topic
+#       |
+#       v
+#   Pub/Sub Subscription
+#       |
+#       v
+#   Apache Beam / Dataflow
+#
+# IMPORTANT:
+# - This application does not perform complete business validation.
+# - Dataflow performs downstream business validation and transformation.
+# - Pub/Sub Schema Registry validates message structure during publishing.
+# - Schema-invalid messages are rejected before reaching Dataflow.
+# - Local dry-run mode can accept malformed JSON for local Beam testing.
+# - This application does not upload batch files to Cloud Storage.
+# ============================================================
+
+
+# ============================================================
+# 1. IMPORT REQUIRED LIBRARIES
+# ============================================================
+
+# asyncio allows blocking operations to run in a worker thread.
+import asyncio
+
+# json is used to inspect incoming JSON messages.
 import json
 
-# Logging means recording information about what an application is doing
+# logging records application activity and failures.
 import logging
 
-# This reads the GCP project ID from an environment because configuration can change between local development and cloud deploment without changing the Python code.
+# os reads application configuration from environment variables.
 import os
 
-# FastAPI - Creeates the API application
-# Request - Provides access to incoming HTTP request information and data
-# Response - Allows to construct an HTTP response
-from fastapi import FastAPI, Request, Response
+# FastAPI provides the HTTP application framework.
+from fastapi import FastAPI, Request, HTTPException
 
-# Imports Google's Python client library for Pub/Sub.
-# A client library is a collection of ready-made functions that allows your Python application to communicate with an external service.
-# Instead of manually creating all the network requests required to publish a Pub/Sub message, we can use Google's library.
+# InvalidArgument identifies invalid requests rejected by Google APIs.
+from google.api_core.exceptions import InvalidArgument
+
+# Google Cloud Pub/Sub provides the message publisher client.
 from google.cloud import pubsub_v1
 
-# This configures how application records logs.
-# logging.basicConfig() - Configures the basic logging system,
+
+# ============================================================
+# 2. CONFIGURE APPLICATION LOGGING
+# ============================================================
+
 logging.basicConfig(
-    
-    # level-logging.INFO - Sets the minimum logging to INFO.
-    # DEBUG - Detailed information for debugging
-    # INFO - Normal application activity
-    # WARNING - Something unusual happened
-    # ERROR - An operation failed
-    # CRITICAL - A serious failure occured
     level=logging.INFO,
-    
-    # %(asctime)s -> Date and Time
-    # %(levelname)s -> Logging Level
-    # [cloud-run-producer] -> Application name written as fixed text
-    # %(message)s -> Actual log message
-    format="%(asctime)s %(levelname)s [cloud-run-producer] %(message)s",
+    format=(
+        "%(asctime)s %(levelname)s "
+        "[cloud-run-producer] %(message)s"
+    ),
 )
 
-# This creates a logger object with the name cloud-run-producer which is used to generate log messages from application.
+# Create an application-specific logger.
 logger = logging.getLogger("cloud-run-producer")
 
-# This reads the environment variable. If the variable is not configured, it uses: bigquery-practice-lab.
-PROJECT_ID = os.getenv("GCP_PROJECT_ID", "bigquery-practice-lab")
 
-# It reads the Pub/Sub topic name from the environment. If it is not configured, it uses: orders-stream-topic.
-# This is the topic where order messages will be published.
-TOPIC_ID = os.getenv("PUBSUB_TOPIC_ID", "orders-stream-topic")
+# ============================================================
+# 3. READ ENVIRONMENT VARIABLES
+# ============================================================
 
-# This line decides whether application should publish messaged to Pub/Sub.
-# Reads the environment variable and converts the text into lowercase.
-ENABLE_PUBSUB = os.getenv("ENABLE_PUBSUB", "false").lower() == "true"
+# GCP project containing the Pub/Sub topic.
+PROJECT_ID = os.getenv(
+    "GCP_PROJECT_ID",
+    "bigquery-practice-lab",
+)
 
-# This creates our FastAPI application.
-# API named: Order Ingestion Producer.
-# An application object is the main object that represents API application and use it to define endpoints and configure API behavior.
-app = FastAPI(title="Order Ingestion Producer", version="1.0.0")
+# Pub/Sub topic that receives streaming order events.
+TOPIC_ID = os.getenv(
+    "PUBSUB_TOPIC_ID",
+    "orders-stream-topic",
+)
 
-# This line creates a Pub/Sub publisher client only when Pub/Sub is enabled.
-# A publisher is an application or component that sends messages to a Pub/Sub topic.
-# PublisherClient() creates a Google Cloud Pub/Sub publisher client. 
-# This client provides methods for publishing messages to Pub/Sub.
-publisher = pubsub_v1.PublisherClient() if ENABLE_PUBSUB else None
-topic_path = publisher.topic_path(PROJECT_ID, TOPIC_ID) if publisher else None
+# Publishing remains disabled unless explicitly enabled.
+ENABLE_PUBSUB = (
+    os.getenv(
+        "ENABLE_PUBSUB",
+        "false",
+    ).strip().lower() == "true"
+)
 
-# "/health" - GET HTTP Method - Checks whether the application is running.
-# A decorator is a Python feature that modifies or registers a function's behavior.
-# This endpoint confirms that the API endpoint responds. 
-# It does not prove that Pub/Sub publishing or Dataflow processing is working correctly.
+# Maximum time to wait for Pub/Sub publishing confirmation.
+PUBLISH_TIMEOUT_SECONDS = int(
+    os.getenv(
+        "PUBSUB_PUBLISH_TIMEOUT_SECONDS",
+        "10",
+    )
+)
+
+# Maximum size of an HTTP event payload.
+# This protects the API from unexpectedly large requests.
+MAX_PAYLOAD_BYTES = int(
+    os.getenv(
+        "MAX_PAYLOAD_BYTES",
+        str(1 * 1024 * 1024),
+    )
+)
+
+
+# ============================================================
+# 4. INITIALIZE FASTAPI APPLICATION
+# ============================================================
+
+app = FastAPI(
+    title="Order Ingestion Producer",
+    description=(
+        "Receives order events through HTTP and "
+        "publishes them to Google Cloud Pub/Sub."
+    ),
+    version="2.0.0",
+)
+
+
+# ============================================================
+# 5. INITIALIZE PUB/SUB PUBLISHER
+# ============================================================
+
+# Publisher remains None in local dry-run mode.
+publisher = None
+
+# Stores the complete Pub/Sub topic resource path.
+topic_path = None
+
+if ENABLE_PUBSUB:
+
+    # Check that required configuration is available.
+    if not PROJECT_ID or not TOPIC_ID:
+        raise RuntimeError(
+            "GCP_PROJECT_ID and PUBSUB_TOPIC_ID must be configured."
+        )
+
+    # Create the Google Cloud Pub/Sub publisher client.
+    #
+    # Authentication uses Application Default Credentials.
+    # On Cloud Run, the service account attached to the
+    # service provides these credentials automatically.
+    publisher = pubsub_v1.PublisherClient()
+
+    # Build the complete Pub/Sub topic resource path.
+    #
+    # Example:
+    # projects/bigquery-practice-lab/topics/orders-stream-topic
+    topic_path = publisher.topic_path(
+        PROJECT_ID,
+        TOPIC_ID,
+    )
+
+    # Log the configured publishing destination.
+    logger.info(
+        "Pub/Sub publishing enabled. Topic: %s",
+        topic_path,
+    )
+
+else:
+
+    # Log that the API is running without cloud publishing.
+    logger.info(
+        "Pub/Sub publishing disabled. Local dry-run mode active."
+    )
+
+
+# ============================================================
+# 6. DEFINE THE HEALTH CHECK ENDPOINT
+# ============================================================
+
 @app.get("/health")
 def health():
-    
-    # This function returns a Python dictionary.
-    # FastAPI automatically converts this dictionary into a JSON HTTP response.
-    # It helps verify that Cloud Run application is responding.
-    # It also gives us information about the current configuration.
+
+    # Return the current application health and configuration.
     return {
         "status": "ok",
+        "application": "order-ingestion-api",
         "project": PROJECT_ID,
         "topic": TOPIC_ID,
         "pubsub_enabled": ENABLE_PUBSUB,
+        "publishing_mode": (
+            "cloud"
+            if ENABLE_PUBSUB
+            else "local_dry_run"
+        ),
     }
 
-# This creates a POST endpoint named "/ingest"
+
+# ============================================================
+# 7. DEFINE THE ORDER INGESTION ENDPOINT
+# ============================================================
+
 @app.post("/ingest")
-# async def defines an asynchronous function.
-# request is the parameter containing the incoming HTTP request and Request is the FastAPI request type.
-# It allows the function to access the incoming request body and other request information.
 async def ingest_order(request: Request):
-    # A request body is the actual data send by the client to the API.
-    # await tells Python to wait for the asynchronous operation to finish and return its result.
-    # body() - It returns the raw request body as bytes.
+
+    # --------------------------------------------------------
+    # 7A. READ THE HTTP REQUEST BODY
+    # --------------------------------------------------------
+
+    # Read the complete incoming request body as bytes.
     raw_body = await request.body()
-    
-    # This converts the incoming bytes into readable text.
-    raw_text = raw_body.decode("utf-8", errors="replace").strip()
 
-    # Emit a warning log if payload is malformed JSON, while still forwarding
-    # raw payloads downstream so Dataflow exercises its dead-letter queue (DLQ).
+    # Reject an empty request.
+    if not raw_body.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Request body cannot be empty.",
+        )
+
+    # Protect the application from excessively large requests.
+    if len(raw_body) > MAX_PAYLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Request payload exceeds the allowed size.",
+        )
+
+    # --------------------------------------------------------
+    # 7B. DECODE THE REQUEST BODY
+    # --------------------------------------------------------
+
     try:
-        # This converts JSON text into a Python object.
-        parsed = json.loads(raw_text)
-        
-        # isinstance is a Python built-in function that checkes whether a value belongs to a particular data type.
-        if not isinstance(parsed, dict):
-            logger.warning("Non-object JSON payload received: %s", raw_text[:200])
+
+        # Decode the HTTP body using UTF-8.
+        # Strict decoding prevents silently changing message content.
+        raw_text = raw_body.decode("utf-8").strip()
+
+    except UnicodeDecodeError as exc:
+
+        # Log invalid character encoding.
+        logger.warning(
+            "Request rejected because its body is not valid UTF-8."
+        )
+
+        # Return a client error.
+        raise HTTPException(
+            status_code=400,
+            detail="Request body must use UTF-8 encoding.",
+        ) from exc
+
+    # --------------------------------------------------------
+    # 7C. INSPECT THE JSON PAYLOAD
+    # --------------------------------------------------------
+
+    try:
+
+        # Parse the incoming JSON message.
+        parsed_payload = json.loads(raw_text)
+
+        # Order events are expected to be JSON objects.
+        if not isinstance(parsed_payload, dict):
+
+            # Log the unexpected JSON structure.
+            logger.warning(
+                "JSON payload is not an object. Type: %s",
+                type(parsed_payload).__name__,
+            )
+
     except json.JSONDecodeError:
-        logger.warning("Malformed JSON payload received: %s", raw_text[:200])
 
-    if publisher and topic_path:
-        future = publisher.publish(topic_path, data=raw_text.encode("utf-8"))
-        message_id = future.result(timeout=10)
-        logger.info("Published message_id=%s bytes=%d", message_id, len(raw_text))
-        return {"status": "published", "message_id": message_id}
+        # Log malformed JSON.
+        #
+        # LOCAL MODE:
+        # The malformed payload is accepted for local testing.
+        #
+        # CLOUD MODE:
+        # A schema-bound Pub/Sub topic will reject malformed JSON.
+        # It cannot be delivered to Dataflow through that topic.
+        logger.warning(
+            "Malformed JSON received: %s",
+            raw_text[:200],
+        )
 
-    logger.info("[LOCAL DRY-RUN] Accepted payload: %s", raw_text)
-    return Response(
-        content=json.dumps({"status": "local_dry_run", "received": raw_text}),
-        media_type="application/json",
+    # --------------------------------------------------------
+    # 7D. CLOUD MODE: PUBLISH TO PUB/SUB
+    # --------------------------------------------------------
+
+    if publisher is not None and topic_path is not None:
+
+        try:
+
+            # Publish the original message without changing its content.
+            #
+            # The Pub/Sub topic's attached schema validates the
+            # message structure during publishing.
+            #
+            # Dataflow receives only messages accepted by Pub/Sub.
+            publish_future = publisher.publish(
+                topic_path,
+                data=raw_text.encode("utf-8"),
+            )
+
+            # Wait for Pub/Sub confirmation without blocking
+            # FastAPI's asynchronous event loop.
+            message_id = await asyncio.to_thread(
+                publish_future.result,
+                timeout=PUBLISH_TIMEOUT_SECONDS,
+            )
+
+            # Log successful publication.
+            logger.info(
+                "Pub/Sub publication successful. "
+                "message_id=%s payload_bytes=%d",
+                message_id,
+                len(raw_body),
+            )
+
+            # Return the successful publishing response.
+            return {
+                "status": "published",
+                "message_id": message_id,
+                "project": PROJECT_ID,
+                "topic": TOPIC_ID,
+            }
+
+        except InvalidArgument as exc:
+
+            # Pub/Sub can reject a message that does not satisfy
+            # the topic's schema or other request requirements.
+            logger.warning(
+                "Pub/Sub rejected the message: %s",
+                str(exc),
+            )
+
+            # Return a client error because the message must be corrected.
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Pub/Sub rejected the message. "
+                    "Check JSON structure and the registered topic schema."
+                ),
+            ) from exc
+
+        except Exception as exc:
+
+            # Log unexpected publishing failures.
+            logger.exception(
+                "Unable to publish the event to Pub/Sub."
+            )
+
+            # Return a service-unavailable response.
+            # The producer can retry using an appropriate retry policy.
+            raise HTTPException(
+                status_code=503,
+                detail="Unable to publish the event to Pub/Sub.",
+            ) from exc
+
+    # --------------------------------------------------------
+    # 7E. LOCAL MODE: DRY-RUN
+    # --------------------------------------------------------
+
+    # No Google Cloud service is called in this mode.
+    # The payload is only logged and returned to the caller.
+    logger.info(
+        "[LOCAL DRY-RUN] Received payload: %s",
+        raw_text[:200],
+    )
+
+    # Return a local acknowledgement.
+    return {
+        "status": "local_dry_run",
+        "message": "Payload received. Nothing was published to Pub/Sub.",
+        "received": raw_text,
+    }
+
+
+# ============================================================
+# 8. CLOSE PUB/SUB CLIENT DURING APPLICATION SHUTDOWN
+# ============================================================
+
+@app.on_event("shutdown")
+def shutdown_event():
+
+    # Close the publisher only when it was initialized.
+    if publisher is not None:
+
+        # Release publisher resources.
+        publisher.stop()
+
+        # Log client shutdown.
+        logger.info(
+            "Pub/Sub publisher stopped."
+        )
+
+
+# ============================================================
+# 9. PYTHON ENTRY POINT
+# ============================================================
+
+# Cloud Run normally starts the application through Uvicorn
+# using the configured container command.
+#
+# This entry point is primarily for local development.
+if __name__ == "__main__":
+
+    # Import the Uvicorn ASGI server.
+    import uvicorn
+
+    # Start the FastAPI application.
+    uvicorn.run(
+        "main:app",
+        host="0.0.0.0",
+        port=int(
+            os.getenv("PORT", "8080")
+        ),
+        reload=False,
     )
