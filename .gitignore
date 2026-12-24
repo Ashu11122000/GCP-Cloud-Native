@@ -10,3 +10,5 @@ output/
 data/orders_batch.avro
 data/orders_batch.parquet
 data/stream_events.jsonl
+data/stream_events_malformed.jsonl
+data/stream_events_pubsub.jsonl
