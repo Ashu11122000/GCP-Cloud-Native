@@ -2,124 +2,51 @@
 """
 FILE NAME: dlp_scanner.py
 
-============================================================
 PURPOSE
-============================================================
+-------
+Scan a BigQuery table for sensitive information using
+Google Cloud Sensitive Data Protection (Cloud DLP).
 
-This Python file connects Google Cloud DLP (Sensitive Data
-Protection) with BigQuery.
+The scanner:
+1. Resolves GCP and BigQuery configuration.
+2. Creates a Cloud DLP client.
+3. Configures sensitive information types.
+4. Submits a BigQuery inspection job, or monitors an
+   existing inspection job.
+5. Waits for the inspection job to finish.
+6. Displays processed bytes, estimated bytes, errors,
+   and findings grouped by information type.
+7. Identifies scans that processed zero bytes as INCONCLUSIVE.
 
-It scans a selected BigQuery table to identify sensitive
-information, also called Personally Identifiable Information
-(PII).
-
-Examples:
-- Email addresses
-- Phone numbers
-- Person names
-- Credit card numbers
-- US Social Security numbers
-
-============================================================
-HOW THIS FILE WORKS
-============================================================
-
-STEP 1: Connect to Google Cloud DLP.
-STEP 2: Identify the BigQuery table to scan.
-STEP 3: Configure which sensitive information to detect.
-STEP 4: Submit an inspection job to Google Cloud DLP.
-STEP 5: Wait until the inspection job finishes.
-STEP 6: Display the inspection findings.
-
-============================================================
 IMPORTANT
-============================================================
-
-This script only DETECTS sensitive information.
+---------
+This script detects sensitive information only.
 
 It does NOT:
 - Modify the original BigQuery table.
-- Mask sensitive information.
-- Delete sensitive information.
-- Automatically apply BigQuery security policies.
+- Mask or delete sensitive information.
+- Apply BigQuery column-level or row-level security.
 
-De-identification and access control are separate operations.
+EXIT CODES
+----------
+0 = Scan completed and processed data.
+1 = Scanner execution failed.
+2 = Scan completed but processed zero bytes (INCONCLUSIVE).
 """
 
-
 # ============================================================
-# 1. IMPORT REQUIRED PYTHON LIBRARIES
+# 1. IMPORT REQUIRED LIBRARIES
 # ============================================================
 
 import argparse
-# argparse allows us to pass values to this Python script
-# through the terminal.
-#
-# Example:
-# python src/dlp_scanner.py --project bigquery-practice-lab
-#
-# It helps us provide project ID, dataset ID and table ID
-# without hardcoding them inside the program.
-
-
 import logging
-# logging helps us display execution information.
-#
-# For example:
-# - Connecting to Google Cloud DLP.
-# - Starting an inspection job.
-# - Inspection completed successfully.
-# - Error occurred.
-
-
 import os
-# os allows Python to read environment variables.
-#
-# Environment variables store configuration values outside
-# the Python source code.
-#
-# Example:
-# GCP_PROJECT_ID=bigquery-practice-lab
-
-
+import subprocess
 import sys
-# sys provides access to Python interpreter functions.
-#
-# We use sys.exit(1) when the scanner encounters an error.
-# Exit code 1 indicates unsuccessful execution.
-
-
 import time
-# time provides time-related functions.
-#
-# We use it to:
-# - Check how long the DLP job has been running.
-# - Wait between status checks.
-# - Stop waiting after a maximum time.
-
 
 from google.cloud import dlp_v2
-# Imports the official Google Cloud DLP Python client library.
-#
-# This library allows Python to communicate with the
-# Google Cloud DLP API.
-#
-# Through this library, we can:
-# - Create DLP inspection jobs.
-# - Inspect BigQuery tables.
-# - Check inspection job status.
-# - Retrieve inspection results.
-
-
 from google.api_core.exceptions import GoogleAPICallError
-# Imports Google's common API exception class.
-#
-# It helps us catch errors returned by Google Cloud APIs.
-#
-# Examples:
-# - Permission denied.
-# - API unavailable.
-# - Invalid API request.
 
 
 # ============================================================
@@ -128,88 +55,290 @@ from google.api_core.exceptions import GoogleAPICallError
 
 logging.basicConfig(
     level=logging.INFO,
-    # INFO means display informational messages and errors.
-    # DEBUG messages will not be displayed with this setting.
-
-    format="%(asctime)s | %(levelname)s | %(message)s"
-    # Defines the structure of each log message.
-    #
-    # asctime     = Date and time of the message.
-    # levelname   = INFO, WARNING, ERROR, etc.
-    # message     = Actual message.
+    format="%(asctime)s | %(levelname)s | %(message)s",
 )
 
 logger = logging.getLogger(__name__)
-# Creates a logger for this Python file.
-#
-# __name__ contains the current module name.
-#
-# We use logger.info(), logger.warning() and logger.error()
-# instead of printing every execution message.
 
 
 # ============================================================
 # 3. DEFAULT CONFIGURATION
 # ============================================================
 
-DEFAULT_LOCATION = "global"
-# Specifies the default Google Cloud DLP processing location.
-#
-# Cloud DLP inspection jobs are created under a location.
-# We use global as the default location here.
-#
-# The selected location must be supported by the DLP API
-# and compatible with the data location requirements.
+DEFAULT_PROJECT_ID = "bigquery-practice-lab"
+DEFAULT_DATASET_ID = "processed"
+DEFAULT_TABLE_ID = "orders"
 
+# Cloud DLP processing location.
+# This is separate from the BigQuery dataset location.
+DEFAULT_LOCATION = "us-central1"
 
-DEFAULT_INFO_TYPES = [
-    # Defines the sensitive information types that DLP
-    # should search for inside the BigQuery table.
+# Maximum number of BigQuery rows to inspect.
+DEFAULT_MAX_ROWS = 1000
 
-    "EMAIL_ADDRESS",
-    # Detects email addresses.
-    # Example: user@example.com
-
-    "PHONE_NUMBER",
-    # Detects phone numbers.
-    # Example: +1-555-123-4567
-
-    "PERSON_NAME",
-    # Detects possible person names.
-    # Detection depends on the context and confidence.
-
-    "CREDIT_CARD_NUMBER",
-    # Detects credit card number patterns.
-
-    "US_SOCIAL_SECURITY_NUMBER",
-    # Detects US Social Security numbers.
-]
-# These are predefined information types supported by DLP.
-#
-# You can add or remove information types depending on
-# your project's data and compliance requirements.
-
-
+# Wait between DLP job status checks.
 POLL_INTERVAL_SECONDS = 10
-# Defines how often Python checks the DLP job status.
-#
-# 10 means Python waits 10 seconds between checks.
-#
-# This prevents repeatedly calling the Google API
-# without a meaningful waiting interval.
 
-
+# Maximum time to wait for a DLP job.
 MAX_WAIT_SECONDS = 3600
-# Defines the maximum time Python will wait for the job.
-#
-# 3600 seconds = 1 hour.
-#
-# If the job does not finish within this time,
-# the script raises a timeout error.
+
+# Sensitive information types to detect.
+DEFAULT_INFO_TYPES = [
+    "EMAIL_ADDRESS",
+    "PHONE_NUMBER",
+    "PERSON_NAME",
+    "CREDIT_CARD_NUMBER",
+    "US_SOCIAL_SECURITY_NUMBER",
+]
+
+# Numeric representations of the DLP JobState enum.
+# These values are used as a fallback when the client
+# returns the state as an integer.
+JOB_STATE_MAP = {
+    0: "UNSPECIFIED",
+    1: "PENDING",
+    2: "RUNNING",
+    3: "DONE",
+    4: "CANCELED",
+    5: "FAILED",
+}
 
 
 # ============================================================
-# 4. CREATE GOOGLE CLOUD DLP CLIENT
+# 4. RESOLVE ACTIVE GCLOUD PROJECT
+# ============================================================
+
+def get_gcloud_project():
+    """
+    Retrieve the project configured in the active gcloud profile.
+
+    Returns None if the project cannot be retrieved.
+    """
+
+    try:
+        result = subprocess.run(
+            [
+                "gcloud",
+                "config",
+                "get-value",
+                "project",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+
+        project_id = result.stdout.strip()
+
+        if project_id and project_id != "(unset)":
+            return project_id
+
+    except (
+        subprocess.SubprocessError,
+        FileNotFoundError,
+    ) as error:
+
+        logger.warning(
+            "Could not retrieve active gcloud project: %s",
+            error,
+        )
+
+    return None
+
+
+# ============================================================
+# 5. RESOLVE CONFIGURATION
+# ============================================================
+
+def resolve_configuration():
+    """
+    Resolve project, dataset, table, location and row limit.
+
+    Configuration priority:
+
+    1. Command-line arguments.
+    2. Environment variables.
+    3. Assignment defaults.
+
+    The active gcloud project is used if no project is
+    otherwise configured.
+    """
+
+    parser = argparse.ArgumentParser(
+        description=(
+            "Scan a BigQuery table for sensitive information "
+            "using Google Cloud DLP."
+        )
+    )
+
+    parser.add_argument(
+        "--project",
+        default=None,
+        help="GCP project ID.",
+    )
+
+    parser.add_argument(
+        "--dataset",
+        default=None,
+        help="BigQuery dataset ID.",
+    )
+
+    parser.add_argument(
+        "--table",
+        default=None,
+        help="BigQuery table ID.",
+    )
+
+    parser.add_argument(
+        "--location",
+        default=None,
+        help="Cloud DLP processing location.",
+    )
+
+    parser.add_argument(
+        "--max-rows",
+        type=int,
+        default=None,
+        help="Maximum number of BigQuery rows to inspect.",
+    )
+
+    parser.add_argument(
+        "--job-name",
+        default=None,
+        help=(
+            "Existing DLP inspection job resource name. "
+            "When provided, the scanner monitors that job "
+            "instead of submitting a new inspection."
+        ),
+    )
+
+    args = parser.parse_args()
+
+    # --------------------------------------------------------
+    # Resolve project ID.
+    # --------------------------------------------------------
+
+    project_id = (
+        args.project
+        or os.getenv("GCP_PROJECT_ID")
+        or os.getenv("GOOGLE_CLOUD_PROJECT")
+        or os.getenv("PROJECT_ID")
+        or get_gcloud_project()
+        or DEFAULT_PROJECT_ID
+    )
+
+    # --------------------------------------------------------
+    # Resolve dataset ID.
+    # --------------------------------------------------------
+
+    dataset_id = (
+        args.dataset
+        or os.getenv("BIGQUERY_DATASET")
+        or os.getenv("DATASET_NAME")
+        or os.getenv("DATASET_ID")
+        or DEFAULT_DATASET_ID
+    )
+
+    # --------------------------------------------------------
+    # Resolve table ID.
+    # --------------------------------------------------------
+
+    table_id = (
+        args.table
+        or os.getenv("BIGQUERY_TABLE")
+        or os.getenv("TABLE_NAME")
+        or os.getenv("TABLE_ID")
+        or DEFAULT_TABLE_ID
+    )
+
+    # --------------------------------------------------------
+    # Resolve DLP location.
+    # --------------------------------------------------------
+
+    location = (
+        args.location
+        or os.getenv("DLP_LOCATION")
+        or DEFAULT_LOCATION
+    )
+
+    # --------------------------------------------------------
+    # Resolve maximum rows.
+    # --------------------------------------------------------
+
+    max_rows_value = (
+        args.max_rows
+        if args.max_rows is not None
+        else (
+            os.getenv("DLP_MAX_ROWS")
+            or os.getenv("MAX_ROWS")
+            or DEFAULT_MAX_ROWS
+        )
+    )
+
+    try:
+        max_rows = int(max_rows_value)
+
+    except (TypeError, ValueError):
+        parser.error(
+            "Maximum rows must be a valid positive integer."
+        )
+
+    # --------------------------------------------------------
+    # Resolve optional existing job name.
+    # --------------------------------------------------------
+
+    job_name = (
+        args.job_name
+        or os.getenv("DLP_JOB_NAME")
+        or None
+    )
+
+    # --------------------------------------------------------
+    # Validate configuration.
+    # --------------------------------------------------------
+
+    if not project_id:
+        parser.error(
+            "GCP project ID could not be determined."
+        )
+
+    if not dataset_id:
+        parser.error(
+            "BigQuery dataset ID cannot be empty."
+        )
+
+    if not table_id:
+        parser.error(
+            "BigQuery table ID cannot be empty."
+        )
+
+    if not location:
+        parser.error(
+            "Cloud DLP location cannot be empty."
+        )
+
+    if max_rows <= 0:
+        parser.error(
+            "Maximum rows must be greater than zero."
+        )
+
+    # --------------------------------------------------------
+    # Return resolved configuration.
+    # --------------------------------------------------------
+
+    return {
+        "project_id": project_id,
+        "dataset_id": dataset_id,
+        "table_id": table_id,
+        "location": location,
+        "max_rows": max_rows,
+        "job_name": job_name,
+    }
+
+
+# ============================================================
+# 6. CREATE GOOGLE CLOUD DLP CLIENT
 # ============================================================
 
 def create_dlp_client():
@@ -219,129 +348,65 @@ def create_dlp_client():
     Authentication uses Application Default Credentials.
     """
 
-    logger.info("Connecting to Google Cloud DLP...")
-    # Displays a message before connecting to the DLP API.
+    logger.info(
+        "Connecting to Google Cloud DLP..."
+    )
 
     client = dlp_v2.DlpServiceClient()
-    # Creates the DLP service client.
-    #
-    # This object is responsible for communicating
-    # with the Google Cloud DLP API.
-    #
-    # It uses Application Default Credentials (ADC)
-    # to authenticate with Google Cloud.
-    #
-    # ADC can use credentials configured through:
-    # gcloud auth application-default login
-    #
-    # It does not automatically grant API permissions.
-    # The authenticated identity must have the required IAM roles.
 
-    logger.info("DLP client created successfully.")
-    # Confirms that the client object was created.
+    logger.info(
+        "DLP client created successfully."
+    )
 
     return client
-    # Returns the DLP client so other functions can use it.
 
 
 # ============================================================
-# 5. CREATE BIGQUERY TABLE REFERENCE
+# 7. CREATE BIGQUERY TABLE REFERENCE
 # ============================================================
 
-def create_table_reference(project_id, dataset_id, table_id):
+def create_table_reference(
+    project_id,
+    dataset_id,
+    table_id,
+):
     """
-    Identify the BigQuery table that Cloud DLP must scan.
+    Create a reference to the BigQuery table to inspect.
     """
 
-    table_reference = dlp_v2.BigQueryTable(
+    return dlp_v2.BigQueryTable(
         project_id=project_id,
-        # Identifies the GCP project containing BigQuery.
-
         dataset_id=dataset_id,
-        # Identifies the BigQuery dataset.
-
         table_id=table_id,
-        # Identifies the exact BigQuery table.
     )
-    # Creates a BigQuery table reference.
-    #
-    # Example:
-    #
-    # project_id = bigquery-practice-lab
-    # dataset_id = processed
-    # table_id   = orders
-    #
-    # Full table identity:
-    # bigquery-practice-lab.processed.orders
-    #
-    # This reference tells DLP which table to inspect.
-    # It does not copy the table into a local Python file.
-
-    return table_reference
-    # Returns the table reference to the calling function.
 
 
 # ============================================================
-# 6. CONFIGURE SENSITIVE INFORMATION DETECTION
+# 8. CONFIGURE SENSITIVE INFORMATION DETECTION
 # ============================================================
 
-def create_inspect_config(info_types=None):
+def create_inspect_config():
     """
-    Configure which types of sensitive information to detect.
+    Configure the sensitive information types to detect.
 
-    POSSIBLE likelihood means that DLP can report findings
-    starting from the POSSIBLE confidence level.
+    include_quote=False prevents matched source values from
+    being included in the inspection findings.
     """
 
-    if info_types is None:
-        # Checks whether the caller supplied custom
-        # sensitive information types.
-
-        info_types = DEFAULT_INFO_TYPES
-        # If no custom types are provided, use our defaults.
-
-    inspect_config = dlp_v2.InspectConfig(
-        # Creates a DLP inspection configuration.
-        # It defines WHAT information DLP should search for.
-
+    return dlp_v2.InspectConfig(
         info_types=[
-            # Creates a list of DLP information type objects.
-
             dlp_v2.InfoType(name=info_type)
-            # Converts each string into a Google DLP InfoType.
-            #
-            # Example:
-            # "EMAIL_ADDRESS"
-            # becomes:
-            # InfoType(name="EMAIL_ADDRESS")
-
-            for info_type in info_types
-            # Repeats the conversion for every information type.
+            for info_type in DEFAULT_INFO_TYPES
         ],
 
         min_likelihood=dlp_v2.Likelihood.POSSIBLE,
-        # Defines the minimum confidence level for reporting
-        # a potential sensitive information finding.
-        #
-        # POSSIBLE is a relatively inclusive threshold.
-        # It can produce more findings, including false positives.
 
         include_quote=False,
-        # Prevents the original matched text from being included
-        # in the inspection findings.
-        #
-        # For example, DLP can report that an email was found
-        # without including the actual email address in the
-        # result quote.
     )
-
-    return inspect_config
-    # Returns the inspection configuration.
-    # Another function will attach it to the DLP job.
 
 
 # ============================================================
-# 7. START DLP INSPECTION JOB
+# 9. START DLP INSPECTION JOB
 # ============================================================
 
 def start_inspection_job(
@@ -350,462 +415,638 @@ def start_inspection_job(
     dataset_id,
     table_id,
     location,
+    max_rows,
 ):
     """
-    Submit a DLP inspection job for a BigQuery table.
+    Submit a new Cloud DLP inspection job for a BigQuery table.
     """
 
-    parent = f"projects/{project_id}/locations/{location}"
-    # Creates the parent resource name for the DLP job.
-    #
-    # Example:
-    # projects/bigquery-practice-lab/locations/global
-    #
-    # This tells Google Cloud which project and location
-    # should own the inspection job.
+    # Construct the DLP parent resource.
+    parent = (
+        f"projects/{project_id}/locations/{location}"
+    )
 
+    # Identify the source BigQuery table.
     table_reference = create_table_reference(
         project_id,
         dataset_id,
         table_id,
     )
-    # Calls our earlier function to identify the
-    # exact BigQuery table that must be inspected.
 
+    # Configure sensitive information detection.
     inspect_config = create_inspect_config()
-    # Calls our earlier function to configure the
-    # sensitive information types to detect.
 
+    # Configure BigQuery as the inspection source.
     storage_config = dlp_v2.StorageConfig(
-        # Creates the storage configuration.
-        # It tells DLP WHERE the data to inspect is stored.
-
         big_query_options=dlp_v2.BigQueryOptions(
-            # Specifies that the source data is in BigQuery.
-
             table_reference=table_reference,
-            # Supplies the BigQuery table reference.
+            rows_limit=max_rows,
         )
     )
-    # We are not downloading the table to our computer.
-    # DLP reads the configured BigQuery source as part
-    # of its inspection job.
 
+    # Combine inspection and storage configurations.
     inspect_job = dlp_v2.InspectJobConfig(
-        # Combines all the instructions for this inspection.
-
         inspect_config=inspect_config,
-        # WHAT should DLP search for?
-
         storage_config=storage_config,
-        # WHERE should DLP search?
     )
 
     logger.info(
-        "Starting DLP inspection for %s.%s.%s",
+        "Submitting DLP inspection for %s.%s.%s",
         project_id,
         dataset_id,
         table_id,
     )
-    # Displays the fully qualified table identity.
-    #
-    # Example:
-    # bigquery-practice-lab.processed.orders
 
+    logger.info(
+        "Maximum rows to inspect: %s",
+        max_rows,
+    )
+
+    logger.info(
+        "Sensitive information types: %s",
+        ", ".join(DEFAULT_INFO_TYPES),
+    )
+
+    # Submit the inspection request to Google Cloud.
     job = client.create_dlp_job(
-        # Sends a request to Google Cloud DLP
-        # to create and start the inspection job.
-
         request={
             "parent": parent,
-            # Specifies the GCP project and DLP location.
-
             "inspect_job": inspect_job,
-            # Supplies the complete inspection instructions.
         }
     )
-    # This is where the actual DLP API request happens.
-    #
-    # Google Cloud receives the request and creates
-    # an inspection job.
-    #
-    # Job execution happens in Google Cloud,
-    # not inside our local Python process.
 
-    logger.info("DLP inspection job submitted.")
-    # Confirms that the job submission request succeeded.
+    logger.info(
+        "DLP inspection job submitted successfully."
+    )
 
-    logger.info("Job name: %s", job.name)
-    # Displays the unique resource name of the job.
-    #
-    # We need this name to check the job status later.
+    logger.info(
+        "Job name: %s",
+        job.name,
+    )
 
     return job.name
-    # Returns the DLP job name to the main function.
 
 
 # ============================================================
-# 8. WAIT FOR INSPECTION JOB
+# 10. NORMALIZE DLP JOB STATE
+# ============================================================
+
+def normalize_job_state(state):
+    """
+    Convert a DLP job state into a consistent readable name.
+
+    Depending on the installed client library, the state
+    can be represented as:
+
+        DONE
+        JOB_STATE_DONE
+        An integer-backed enum value
+
+    This function handles all three representations.
+    """
+
+    # Try the enum's name property first.
+    state_name = getattr(
+        state,
+        "name",
+        None,
+    )
+
+    if state_name is not None:
+
+        state_name = str(state_name)
+
+    else:
+
+        # Convert integer-backed enum values.
+        try:
+            numeric_state = int(state)
+
+            state_name = JOB_STATE_MAP.get(
+                numeric_state,
+                str(numeric_state),
+            )
+
+        except (TypeError, ValueError):
+
+            state_name = str(state)
+
+    # Remove any dotted enum representation.
+    state_name = state_name.upper().split(".")[-1]
+
+    # Remove the JOB_STATE_ prefix when present.
+    if state_name.startswith("JOB_STATE_"):
+
+        state_name = state_name[len("JOB_STATE_"):]
+
+    return state_name
+
+
+# ============================================================
+# 11. DISPLAY AVAILABLE JOB ERRORS
+# ============================================================
+
+def display_job_errors(job):
+    """
+    Display errors reported by the DLP job, if available.
+
+    The script checks the job's errors field dynamically
+    so it does not fail if the installed API response
+    does not expose that field.
+    """
+
+    errors = getattr(
+        job,
+        "errors",
+        None,
+    )
+
+    if not errors:
+
+        logger.info(
+            "No DLP job errors were reported."
+        )
+
+        return
+
+    logger.warning(
+        "DLP job reported %s error(s).",
+        len(errors),
+    )
+
+    for index, error in enumerate(errors, start=1):
+
+        logger.warning(
+            "DLP error %s: %s",
+            index,
+            error,
+        )
+
+
+# ============================================================
+# 12. WAIT FOR INSPECTION JOB
 # ============================================================
 
 def wait_for_job(client, job_name):
     """
-    Check the DLP job until it completes or fails.
+    Poll an existing DLP job until it completes, fails or times out.
     """
 
-    logger.info("Waiting for DLP inspection to finish...")
-    # Displays a message while the cloud job is running.
+    logger.info(
+        "Waiting for DLP inspection to finish..."
+    )
+
+    logger.info(
+        "Monitoring job: %s",
+        job_name,
+    )
 
     start_time = time.monotonic()
-    # Records the starting time.
-    #
-    # monotonic() is useful for measuring elapsed time
-    # because it is not affected by changes to the system clock.
 
     while True:
-        # Starts an indefinite loop.
-        # It continues checking the job until a condition
-        # causes the function to return or raise an error.
 
+        # Retrieve the latest inspection job status.
         job = client.get_dlp_job(
-            # Calls the DLP API to retrieve the latest job status.
-
-            request={"name": job_name}
-            # Identifies the exact inspection job using its name.
+            request={
+                "name": job_name,
+            }
         )
 
-        state = job.state
-        # Extracts the current job state.
-        #
-        # Possible states include:
-        # PENDING, RUNNING, DONE, FAILED and CANCELED.
+        # Read and normalize the current job state.
+        state_name = normalize_job_state(job.state)
 
-        if state == dlp_v2.DlpJob.JobState.JOB_STATE_DONE:
-            # Checks whether the inspection completed successfully.
+        logger.info(
+            "Current DLP job state: %s",
+            state_name,
+        )
 
-            logger.info("DLP inspection completed successfully.")
-            # Displays successful completion.
+        # ----------------------------------------------------
+        # Successful completion.
+        # ----------------------------------------------------
+
+        if state_name == "DONE":
+
+            logger.info(
+                "DLP inspection job reached DONE state."
+            )
 
             return job
-            # Returns the completed job, including its
-            # inspection result details.
-            #
-            # Returning also stops the while loop.
 
-        if state in (
-            dlp_v2.DlpJob.JobState.JOB_STATE_FAILED,
-            dlp_v2.DlpJob.JobState.JOB_STATE_CANCELED,
+        # ----------------------------------------------------
+        # Failed or canceled job.
+        # ----------------------------------------------------
+
+        if state_name in (
+            "FAILED",
+            "CANCELED",
         ):
-            # Checks whether the job failed or was canceled.
+
+            display_job_errors(job)
 
             raise RuntimeError(
-                f"DLP inspection did not complete. Job state: {state}"
+                "DLP inspection did not complete successfully. "
+                f"Job state: {state_name}"
             )
-            # Raises an error so the main function can
-            # handle the unsuccessful inspection.
 
-        if time.monotonic() - start_time > MAX_WAIT_SECONDS:
-            # Calculates the elapsed time.
-            #
-            # If the elapsed time exceeds our configured
-            # maximum waiting period, stop polling.
+        # ----------------------------------------------------
+        # Unexpected or unspecified job state.
+        # ----------------------------------------------------
+
+        if state_name in (
+            "UNSPECIFIED",
+            "0",
+        ):
+
+            logger.warning(
+                "DLP job has an unspecified state."
+            )
+
+        # ----------------------------------------------------
+        # Maximum waiting time.
+        # ----------------------------------------------------
+
+        elapsed_time = (
+            time.monotonic() - start_time
+        )
+
+        if elapsed_time > MAX_WAIT_SECONDS:
 
             raise TimeoutError(
-                "DLP inspection exceeded the maximum waiting time."
+                "DLP inspection exceeded the maximum "
+                "waiting time of "
+                f"{MAX_WAIT_SECONDS} seconds."
             )
-            # Stops execution because the job took too long.
 
-        logger.info("Current DLP job state: %s", state)
-        # Displays the latest state if the job is still running.
-
+        # Wait before checking the job again.
         time.sleep(POLL_INTERVAL_SECONDS)
-        # Pauses Python for 10 seconds before checking again.
-        #
-        # This avoids repeatedly sending API requests.
 
 
 # ============================================================
-# 9. DISPLAY INSPECTION RESULTS
+# 13. EXTRACT INSPECTION RESULT
+# ============================================================
+
+def get_inspection_result(job):
+    """
+    Safely retrieve the DLP inspection result.
+
+    Returns None if inspection details or results are missing.
+    """
+
+    inspect_details = getattr(
+        job,
+        "inspect_details",
+        None,
+    )
+
+    if inspect_details is None:
+        return None
+
+    return getattr(
+        inspect_details,
+        "result",
+        None,
+    )
+
+
+# ============================================================
+# 14. DISPLAY INSPECTION RESULTS
 # ============================================================
 
 def display_results(job):
     """
-    Display the number of sensitive findings grouped
-    by information type.
+    Display inspection statistics and findings.
+
+    Returns:
+
+        True  = Data was processed.
+        False = Zero bytes processed or result unavailable.
+
+    A zero-byte scan is INCONCLUSIVE. It must never be
+    reported as proof that no sensitive information exists.
     """
 
-    logger.info("=" * 55)
-    # Prints a separator to make the output easier to read.
-
-    logger.info("CLOUD DLP INSPECTION RESULTS")
-    # Prints the report heading.
-
-    logger.info("=" * 55)
-    # Prints another separator.
-
-    result = job.inspect_details.result
-    # Extracts the inspection result from the completed DLP job.
-    #
-    # The result contains statistics about detected
-    # sensitive information.
-
-    if result is None:
-        # Checks whether DLP returned result details.
-
-        logger.warning("No inspection result details are available.")
-        # Displays a warning if result details are missing.
-
-        return
-        # Stops this function because there is nothing to display.
-
-    statistics = result.info_type_stats or []
-    # Extracts the findings grouped by information type.
-    #
-    # Example:
-    # EMAIL_ADDRESS: 10
-    # PHONE_NUMBER: 5
-    #
-    # If no statistics exist, use an empty list.
-
-    if not statistics:
-        # Checks whether the statistics list is empty.
-
-        logger.info("No sensitive information findings reported.")
-        # Displays a message when there are no reported findings.
-
-        return
-        # Stops the function.
-
-    total_findings = 0
-    # Initializes a variable to count all reported findings.
-
-    for statistic in statistics:
-        # Loops through every information type in the result.
-
-        info_type = statistic.info_type.name
-        # Extracts the information type name.
-        #
-        # Example: EMAIL_ADDRESS
-
-        count = statistic.count
-        # Extracts how many findings were detected
-        # for this particular information type.
-
-        total_findings += count
-        # Adds this information type's findings
-        # to the overall total.
-
-        logger.info(
-            "Information Type: %-30s | Findings: %s",
-            info_type,
-            count,
-        )
-        # Displays the information type and its finding count.
-        #
-        # %-30s formats the type name into a 30-character
-        # left-aligned text field.
-
-    logger.info("-" * 55)
-    # Prints a separator before the total.
-
-    logger.info("TOTAL FINDINGS: %s", total_findings)
-    # Displays the total findings across all information types.
-
-    logger.info("=" * 55)
-    # Prints the final separator.
+    logger.info("=" * 65)
 
     logger.info(
-        "Note: Findings are inspection results, not proof that "
-        "the source data has been masked or protected."
+        "CLOUD DLP INSPECTION RESULTS"
     )
-    # Reminds us that detection does not change the source data.
+
+    logger.info("=" * 65)
+
+    # Display the completed job state.
+    state_name = normalize_job_state(
+        job.state
+    )
+
+    logger.info(
+        "Final Job State: %s",
+        state_name,
+    )
+
+    # Retrieve inspection result details.
+    result = get_inspection_result(job)
+
+    if result is None:
+
+        logger.error(
+            "Inspection result details are unavailable."
+        )
+
+        logger.error(
+            "Scan outcome: INCONCLUSIVE."
+        )
+
+        return False
+
+    # --------------------------------------------------------
+    # Display processed and estimated bytes.
+    # --------------------------------------------------------
+
+    processed_bytes = getattr(
+        result,
+        "processed_bytes",
+        0,
+    )
+
+    estimated_bytes = getattr(
+        result,
+        "total_estimated_bytes",
+        0,
+    )
+
+    logger.info(
+        "Bytes Processed: %s",
+        f"{processed_bytes:,}",
+    )
+
+    logger.info(
+        "Estimated Total Bytes: %s",
+        f"{estimated_bytes:,}",
+    )
+
+    # --------------------------------------------------------
+    # Display job errors.
+    # --------------------------------------------------------
+
+    display_job_errors(job)
+
+    # --------------------------------------------------------
+    # Detect zero-byte scans.
+    # --------------------------------------------------------
+
+    if processed_bytes <= 0:
+
+        logger.warning("=" * 65)
+
+        logger.warning(
+            "SCAN OUTCOME: INCONCLUSIVE"
+        )
+
+        logger.warning(
+            "Cloud DLP completed the job but processed "
+            "zero bytes."
+        )
+
+        logger.warning(
+            "No conclusion can be made about whether "
+            "the BigQuery table contains sensitive data."
+        )
+
+        logger.warning(
+            "Investigate table access, source configuration "
+            "and DLP inspection results before trying again."
+        )
+
+        logger.warning("=" * 65)
+
+        return False
+
+    # --------------------------------------------------------
+    # Retrieve findings grouped by information type.
+    # --------------------------------------------------------
+
+    statistics = getattr(
+        result,
+        "info_type_stats",
+        None,
+    ) or []
+
+    logger.info("-" * 65)
+
+    logger.info(
+        "SENSITIVE INFORMATION FINDINGS"
+    )
+
+    logger.info("-" * 65)
+
+    total_findings = 0
+
+    # Display findings for each information type.
+    for statistic in statistics:
+
+        info_type_object = getattr(
+            statistic,
+            "info_type",
+            None,
+        )
+
+        info_type = getattr(
+            info_type_object,
+            "name",
+            "UNKNOWN",
+        )
+
+        count = getattr(
+            statistic,
+            "count",
+            0,
+        )
+
+        total_findings += count
+
+        logger.info(
+            "Information Type: %-35s | Findings: %s",
+            info_type,
+            f"{count:,}",
+        )
+
+    # --------------------------------------------------------
+    # Display final scan outcome.
+    # --------------------------------------------------------
+
+    logger.info("-" * 65)
+
+    logger.info(
+        "TOTAL FINDINGS: %s",
+        f"{total_findings:,}",
+    )
+
+    if total_findings > 0:
+
+        logger.warning(
+            "SCAN OUTCOME: SENSITIVE INFORMATION DETECTED."
+        )
+
+    else:
+
+        logger.info(
+            "SCAN OUTCOME: NO FINDINGS REPORTED "
+            "IN THE PROCESSED DATA."
+        )
+
+    logger.info("=" * 65)
+
+    logger.info(
+        "Note: Detection does not modify, mask or secure "
+        "the original BigQuery data."
+    )
+
+    return True
 
 
 # ============================================================
-# 10. MAIN EXECUTION FUNCTION
+# 15. MAIN EXECUTION FUNCTION
 # ============================================================
 
 def main():
-    # This is the main function.
-    # It controls the overall execution order of the scanner.
+    """
+    Execute the complete Cloud DLP scanning workflow.
 
-    parser = argparse.ArgumentParser(
-        description="Scan a BigQuery table for sensitive information."
-    )
-    # Creates a command-line argument parser.
-    #
-    # It allows the user to provide configuration
-    # when executing the Python file.
+    If an existing job name is provided, monitor that job.
 
-    parser.add_argument(
-        "--project",
-        # Name of the command-line argument.
+    Otherwise, submit a new inspection job.
+    """
 
-        default=os.getenv("GCP_PROJECT_ID")
-        or os.getenv("GOOGLE_CLOUD_PROJECT"),
-        # First tries to read GCP_PROJECT_ID.
-        # If it is not set, tries GOOGLE_CLOUD_PROJECT.
-        # If neither exists, the value will be None.
+    # Resolve configuration.
+    config = resolve_configuration()
 
-        help="GCP project ID",
-        # Explains the argument in terminal help.
-    )
+    project_id = config["project_id"]
+    dataset_id = config["dataset_id"]
+    table_id = config["table_id"]
+    location = config["location"]
+    max_rows = config["max_rows"]
+    existing_job_name = config["job_name"]
 
-    parser.add_argument(
-        "--dataset",
-        # BigQuery dataset argument.
+    # Display configuration.
+    logger.info("=" * 65)
 
-        default=os.getenv("BIGQUERY_DATASET"),
-        # Reads the dataset ID from an environment variable
-        # if the user does not provide it in the command.
-
-        help="BigQuery dataset ID",
-        # Help description.
+    logger.info(
+        "STARTING CLOUD DLP SCANNER"
     )
 
-    parser.add_argument(
-        "--table",
-        # BigQuery table argument.
+    logger.info("=" * 65)
 
-        default=os.getenv("BIGQUERY_TABLE"),
-        # Reads the table ID from an environment variable
-        # if the user does not provide it in the command.
-
-        help="BigQuery table ID",
-        # Help description.
+    logger.info(
+        "GCP Project: %s",
+        project_id,
     )
 
-    parser.add_argument(
-        "--location",
-        # DLP processing location argument.
-
-        default=os.getenv("DLP_LOCATION", DEFAULT_LOCATION),
-        # Reads DLP_LOCATION from the environment.
-        # If it is not available, uses "global".
-
-        help="DLP processing location",
-        # Help description.
+    logger.info(
+        "BigQuery Dataset: %s",
+        dataset_id,
     )
 
-    args = parser.parse_args()
-    # Reads the arguments supplied through the terminal.
-    #
-    # Example:
-    # --project bigquery-practice-lab
-    # --dataset processed
-    # --table orders
-    #
-    # The supplied values are stored in the args object.
+    logger.info(
+        "BigQuery Table: %s",
+        table_id,
+    )
 
-    if not args.project or not args.dataset or not args.table:
-        # Checks whether all three required BigQuery
-        # identification values are available.
+    logger.info(
+        "DLP Location: %s",
+        location,
+    )
 
-        parser.error(
-            "Project, dataset and table are required. "
-            "Provide command-line arguments or environment variables."
-        )
-        # Displays an error and stops execution
-        # if any required value is missing.
-
-    logger.info("Starting Cloud DLP scanner.")
-    # Logs the beginning of the overall process.
-
-    logger.info("GCP Project: %s", args.project)
-    # Displays the selected GCP project.
-
-    logger.info("BigQuery Dataset: %s", args.dataset)
-    # Displays the selected BigQuery dataset.
-
-    logger.info("BigQuery Table: %s", args.table)
-    # Displays the selected BigQuery table.
+    logger.info(
+        "Maximum Rows: %s",
+        max_rows,
+    )
 
     try:
-        # Starts error handling.
-        # If an exception occurs inside this block,
-        # the corresponding except block handles it.
 
-        # STEP 1: Create DLP client.
-
+        # STEP 1: Create the DLP client.
         client = create_dlp_client()
-        # Creates the connection object for Google Cloud DLP.
-        #
-        # This uses Google Cloud authentication configured
-        # on the local machine or execution environment.
 
-        # STEP 2: Submit inspection job.
+        # STEP 2: Decide whether to reuse an existing job
+        # or submit a new inspection job.
 
-        job_name = start_inspection_job(
-            client=client,
-            # Supplies the DLP client.
+        if existing_job_name:
 
-            project_id=args.project,
-            # Supplies the GCP project ID.
+            logger.info(
+                "Existing DLP job supplied. "
+                "No new inspection job will be created."
+            )
 
-            dataset_id=args.dataset,
-            # Supplies the BigQuery dataset ID.
+            job_name = existing_job_name
 
-            table_id=args.table,
-            # Supplies the BigQuery table ID.
+        else:
 
-            location=args.location,
-            # Supplies the DLP processing location.
-        )
-        # Submits the inspection request to Google Cloud DLP.
-        # Returns the unique job name.
+            logger.info(
+                "No existing job supplied. "
+                "Submitting a new inspection job."
+            )
 
-        # STEP 3: Wait for inspection.
+            job_name = start_inspection_job(
+                client=client,
+                project_id=project_id,
+                dataset_id=dataset_id,
+                table_id=table_id,
+                location=location,
+                max_rows=max_rows,
+            )
 
+        # STEP 3: Wait for inspection completion.
         completed_job = wait_for_job(
             client=client,
             job_name=job_name,
         )
-        # Repeatedly checks the cloud job until it finishes.
-        # Returns the completed job and its results.
 
-        # STEP 4: Display results.
+        # STEP 4: Display inspection results.
+        data_processed = display_results(
+            completed_job
+        )
 
-        display_results(completed_job)
-        # Extracts and displays sensitive information statistics.
+        # STEP 5: Handle inconclusive scans.
+        if not data_processed:
 
-        logger.info("DLP scanner execution completed.")
-        # Displays the final success message.
+            logger.error(
+                "DLP scanner finished with an "
+                "INCONCLUSIVE result."
+            )
 
-    except (GoogleAPICallError, RuntimeError, TimeoutError) as error:
-        # Handles common Google API errors,
-        # unsuccessful job states and timeout errors.
+            sys.exit(2)
 
-        logger.exception("DLP scanner failed: %s", error)
-        # Displays the error and its traceback.
+        # STEP 6: Report successful execution.
+        logger.info(
+            "DLP scanner execution completed successfully."
+        )
+
+    except (
+        GoogleAPICallError,
+        RuntimeError,
+        TimeoutError,
+    ) as error:
+
+        logger.exception(
+            "DLP scanner failed: %s",
+            error,
+        )
 
         sys.exit(1)
-        # Stops the program with an unsuccessful exit code.
 
     except Exception as error:
-        # Catches any other unexpected error
-        # that was not handled by the previous except block.
 
-        logger.exception("Unexpected DLP scanner error: %s", error)
-        # Displays the unexpected error and traceback.
+        logger.exception(
+            "Unexpected DLP scanner error: %s",
+            error,
+        )
 
         sys.exit(1)
-        # Stops execution with an error status.
 
 
 # ============================================================
-# 11. PYTHON ENTRY POINT
+# 16. PYTHON ENTRY POINT
 # ============================================================
 
 if __name__ == "__main__":
-    # Checks whether this file is being executed directly.
-    #
-    # If we run:
-    # python src/dlp_scanner.py
-    #
-    # __name__ becomes "__main__".
-
-    # If another Python file imports this file,
-    # main() will not automatically execute.
 
     main()
-    # Starts the complete DLP scanning process.

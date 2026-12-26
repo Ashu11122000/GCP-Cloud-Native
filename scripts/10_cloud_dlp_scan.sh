@@ -8,11 +8,19 @@
 #
 # This script:
 # 1. Checks required tools and authentication.
-# 2. Enables the Sensitive Data Protection API.
-# 3. Verifies the BigQuery table.
-# 4. Checks the Python DLP scanner and dependencies.
-# 5. Passes configuration to dlp_scanner.py.
-# 6. Runs the PII inspection.
+# 2. Verifies the active GCP project.
+# 3. Checks the Sensitive Data Protection API.
+# 4. Verifies the BigQuery table and target column.
+# 5. Verifies the dedicated DLP RLS access policy.
+# 6. Checks Python dependencies.
+# 7. Passes configuration to dlp_scanner.py.
+# 8. Runs the DLP inspection.
+# 9. Cleans up temporary files.
+#
+# IMPORTANT:
+# The current Python scanner inspects the entire table.
+# TARGET_COLUMN is validated but does not restrict scanning
+# to that column.
 # ==========================================================
 
 
@@ -20,13 +28,29 @@
 # 0. BASH CONFIGURATION
 # ==========================================================
 
-#!/bin/bash
+# Stop on errors, undefined variables, and pipeline failures.
+set -Eeuo pipefail
 
-# Stop execution when an eligible command fails.
-set -e
+# Temporary schema file, populated later.
+TEMP_SCHEMA_FILE=""
 
-# Display the line number when an error occurs.
-trap 'echo "ERROR: DLP scan failed near line $LINENO."' ERR
+# Display useful error information when a command fails.
+trap 'status=$?; echo "ERROR: DLP scan failed near line ${LINENO} (exit code: ${status})."; exit "$status"' ERR
+
+# Automatically remove temporary files when the script exits.
+cleanup() {
+
+    if [[ -n "$TEMP_SCHEMA_FILE" && -f "$TEMP_SCHEMA_FILE" ]]; then
+
+        rm -f "$TEMP_SCHEMA_FILE"
+
+        echo "Temporary schema file removed."
+
+    fi
+
+}
+
+trap cleanup EXIT
 
 
 # ==========================================================
@@ -46,24 +70,31 @@ DATASET_NAME="processed"
 TABLE_NAME="orders"
 
 # Column containing customer email information.
+# This is validated but the current scanner inspects
+# the complete table.
 TARGET_COLUMN="customer_email"
 
-# Maximum number of rows the Python scanner should inspect.
-# Keep this limited initially to control API usage.
+# Maximum number of rows to inspect.
 MAX_ROWS="1000"
+
+# DLP service agent.
+DLP_SERVICE_AGENT="service-602118101700@dlp-api.iam.gserviceaccount.com"
+
+# Dedicated RLS policy for the DLP service agent.
+DLP_RLS_POLICY="dlp_service_agent_full_access"
 
 
 # ==========================================================
 # 2. PROJECT DIRECTORY CONFIGURATION
 # ==========================================================
 
-# Find the directory where this Bash script is stored.
+# Find the directory containing this script.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Find the main project directory.
+# Find the project root directory.
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# Location of the Python DLP scanner.
+# Python DLP scanner location.
 SCANNER_FILE="$PROJECT_ROOT/src/dlp_scanner.py"
 
 
@@ -71,44 +102,59 @@ SCANNER_FILE="$PROJECT_ROOT/src/dlp_scanner.py"
 # 3. STARTING MESSAGE
 # ==========================================================
 
-echo "=========================================="
-echo "Starting Sensitive Data Protection Scan"
-echo "=========================================="
+echo
+echo "=================================================="
+echo " STARTING SENSITIVE DATA PROTECTION SCAN"
+echo "=================================================="
 
 echo "Project: $PROJECT_ID"
 echo "Region: $REGION"
 echo "Dataset: $DATASET_NAME"
 echo "Table: $TABLE_NAME"
-echo "Target column: $TARGET_COLUMN"
+echo "Validated column: $TARGET_COLUMN"
 echo "Maximum rows: $MAX_ROWS"
+echo "DLP RLS policy: $DLP_RLS_POLICY"
+
+echo
+echo "NOTE: The current Python scanner inspects the"
+echo "entire BigQuery table, not only one column."
+echo
 
 
 # ==========================================================
 # 4. CHECK REQUIRED COMMAND-LINE TOOLS
 # ==========================================================
 
-echo "Checking required tools..."
+echo "Checking required command-line tools..."
 
-# Check Google Cloud CLI.
+# Verify Google Cloud CLI.
 if ! command -v gcloud >/dev/null 2>&1; then
 
-    echo "ERROR: Google Cloud CLI is not installed."
+    echo "ERROR: Google Cloud CLI is unavailable."
     exit 1
 
 fi
 
-# Check BigQuery CLI.
+# Verify BigQuery CLI.
 if ! command -v bq >/dev/null 2>&1; then
 
-    echo "ERROR: BigQuery CLI is not installed."
+    echo "ERROR: BigQuery CLI is unavailable."
     exit 1
 
 fi
 
-# Check Python.
+# Verify Python.
 if ! command -v python >/dev/null 2>&1; then
 
-    echo "ERROR: Python is not installed."
+    echo "ERROR: Python is unavailable."
+    exit 1
+
+fi
+
+# Verify grep.
+if ! command -v grep >/dev/null 2>&1; then
+
+    echo "ERROR: grep is unavailable."
     exit 1
 
 fi
@@ -120,10 +166,10 @@ echo "Required command-line tools are available."
 # 5. CHECK PYTHON DLP SCANNER
 # ==========================================================
 
+echo
 echo "Checking Python DLP scanner..."
 
-# -f checks whether the specified file exists.
-if [ ! -f "$SCANNER_FILE" ]; then
+if [[ ! -f "$SCANNER_FILE" ]]; then
 
     echo "ERROR: Python DLP scanner was not found."
     echo "$SCANNER_FILE"
@@ -139,26 +185,29 @@ echo "Python DLP scanner found."
 # 6. CHECK PYTHON DEPENDENCIES
 # ==========================================================
 
+echo
 echo "Checking Python dependencies..."
 
-# google-cloud-dlp provides the Sensitive Data Protection client.
-if ! python -c "from google.cloud import dlp_v2" >/dev/null 2>&1; then
+# Check Google Cloud DLP library.
+if ! python -c "from google.cloud import dlp_v2" \
+    >/dev/null 2>&1; then
 
     echo "ERROR: google-cloud-dlp is not installed."
 
-    echo "Install it using:"
+    echo "Install using:"
     echo "python -m pip install google-cloud-dlp"
 
     exit 1
 
 fi
 
-# google-cloud-bigquery allows the scanner to query BigQuery.
-if ! python -c "from google.cloud import bigquery" >/dev/null 2>&1; then
+# Check Google Cloud BigQuery library.
+if ! python -c "from google.cloud import bigquery" \
+    >/dev/null 2>&1; then
 
     echo "ERROR: google-cloud-bigquery is not installed."
 
-    echo "Install it using:"
+    echo "Install using:"
     echo "python -m pip install google-cloud-bigquery"
 
     exit 1
@@ -169,31 +218,47 @@ echo "Python dependencies are available."
 
 
 # ==========================================================
-# 7. SET ACTIVE GCP PROJECT
+# 7. SET AND VERIFY ACTIVE GCP PROJECT
 # ==========================================================
 
-echo "Setting active GCP project..."
+echo
+echo "Configuring active GCP project..."
 
 gcloud config set project "$PROJECT_ID"
+
+# Verify that the configured project is correct.
+ACTIVE_PROJECT="$(gcloud config get-value project 2>/dev/null)"
+
+if [[ "$ACTIVE_PROJECT" != "$PROJECT_ID" ]]; then
+
+    echo "ERROR: Active GCP project does not match."
+    echo "Expected: $PROJECT_ID"
+    echo "Actual: $ACTIVE_PROJECT"
+
+    exit 1
+
+fi
+
+# Verify project access.
+gcloud projects describe "$PROJECT_ID" >/dev/null
+
+echo "Active GCP project verified: $ACTIVE_PROJECT"
 
 
 # ==========================================================
 # 8. CHECK GOOGLE CLOUD AUTHENTICATION
 # ==========================================================
 
+echo
 echo "Checking Application Default Credentials..."
 
-# Python Google Cloud libraries use Application Default
-# Credentials (ADC) to authenticate API requests.
-#
-# This command checks whether ADC can provide an access token.
-
+# Python Google Cloud libraries use ADC.
 if ! gcloud auth application-default print-access-token \
     >/dev/null 2>&1; then
 
-    echo "ERROR: Application Default Credentials are unavailable."
+    echo "ERROR: Application Default Credentials unavailable."
 
-    echo "Run this command first:"
+    echo "Run:"
     echo "gcloud auth application-default login"
 
     exit 1
@@ -204,163 +269,233 @@ echo "Application Default Credentials are available."
 
 
 # ==========================================================
-# 9. ENABLE SENSITIVE DATA PROTECTION API
+# 9. CHECK SENSITIVE DATA PROTECTION API
 # ==========================================================
 
-echo "Enabling Sensitive Data Protection API..."
+echo
+echo "Checking Sensitive Data Protection API..."
 
-# dlp.googleapis.com = Sensitive Data Protection API.
-#
-# This API allows Python code to inspect sensitive information.
+# Check whether the API is already enabled.
+if gcloud services list \
+    --enabled \
+    --project="$PROJECT_ID" \
+    --filter="config.name=dlp.googleapis.com" \
+    --format="value(config.name)" \
+    | grep -Fxq "dlp.googleapis.com"; then
 
-gcloud services enable dlp.googleapis.com \
-    --project="$PROJECT_ID"
+    echo "Sensitive Data Protection API is already enabled."
 
-echo "Sensitive Data Protection API enabled."
+else
+
+    echo "Sensitive Data Protection API is not enabled."
+
+    echo "Enabling the API..."
+
+    gcloud services enable dlp.googleapis.com \
+        --project="$PROJECT_ID"
+
+    echo "Sensitive Data Protection API enabled."
+
+fi
 
 
 # ==========================================================
 # 10. VERIFY BIGQUERY TABLE
 # ==========================================================
 
+echo
 echo "Checking BigQuery table..."
 
-# Verify that the target table exists.
-#
-# Format:
-# PROJECT_ID:DATASET_NAME.TABLE_NAME
+TABLE_REFERENCE="$PROJECT_ID:$DATASET_NAME.$TABLE_NAME"
 
-if ! bq show \
-    "$PROJECT_ID:$DATASET_NAME.$TABLE_NAME" \
-    >/dev/null 2>&1; then
+# Verify that the table exists.
+if ! bq show "$TABLE_REFERENCE" >/dev/null 2>&1; then
 
     echo "ERROR: Target BigQuery table does not exist."
-
-    echo "$PROJECT_ID.$DATASET_NAME.$TABLE_NAME"
+    echo "$TABLE_REFERENCE"
 
     exit 1
 
 fi
 
-echo "BigQuery table exists."
+echo "BigQuery table exists: $TABLE_REFERENCE"
 
 
 # ==========================================================
 # 11. VERIFY TARGET COLUMN
 # ==========================================================
 
+echo
 echo "Checking target column..."
 
-# Get the table schema in JSON format.
-#
-# Python checks whether customer_email exists in the schema.
+# Create a temporary file for the table schema.
+TEMP_SCHEMA_FILE="$(mktemp)"
 
+# Retrieve the BigQuery table schema.
 bq show \
     --format=json \
-    "$PROJECT_ID:$DATASET_NAME.$TABLE_NAME" \
-    > "$PROJECT_ROOT/table_schema_temp.json"
+    "$TABLE_REFERENCE" \
+    > "$TEMP_SCHEMA_FILE"
 
-python - "$PROJECT_ROOT/table_schema_temp.json" "$TARGET_COLUMN" <<'PYTHON'
+# Use Python to verify the requested column.
+python - "$TEMP_SCHEMA_FILE" "$TARGET_COLUMN" <<'PYTHON'
 
 import json
 import sys
 
+# Read command-line arguments.
 schema_file = sys.argv[1]
 target_column = sys.argv[2]
 
+# Load BigQuery table metadata.
 with open(schema_file, "r", encoding="utf-8") as file:
     table = json.load(file)
 
+# Extract schema fields.
 fields = table.get("schema", {}).get("fields", [])
 
+# Extract column names.
 column_names = [
     field.get("name")
     for field in fields
 ]
 
+# Verify that the requested column exists.
 if target_column not in column_names:
+
     raise SystemExit(
         f"ERROR: Column '{target_column}' was not found."
     )
 
-print(f"Target column '{target_column}' exists.")
+print(
+    f"Target column '{target_column}' exists."
+)
+
+print(
+    "NOTE: Column validation does not restrict "
+    "the current whole-table DLP inspection."
+)
 
 PYTHON
 
 # Remove the temporary schema file.
-rm -f "$PROJECT_ROOT/table_schema_temp.json"
+rm -f "$TEMP_SCHEMA_FILE"
+
+TEMP_SCHEMA_FILE=""
+
+echo "Target column verification completed."
 
 
 # ==========================================================
-# 12. PASS CONFIGURATION TO PYTHON SCANNER
+# 12. VERIFY DLP ROW-LEVEL SECURITY POLICY
 # ==========================================================
 
+echo
+echo "Checking DLP Row-Level Security policy..."
+
+# Retrieve existing row access policies.
+RLS_POLICIES="$(bq ls --row_access_policies "$TABLE_REFERENCE")"
+
+# Verify the dedicated policy name.
+if ! printf '%s\n' "$RLS_POLICIES" \
+    | grep -Fq "$DLP_RLS_POLICY"; then
+
+    echo "ERROR: Dedicated DLP RLS policy was not found."
+
+    echo "Expected policy: $DLP_RLS_POLICY"
+
+    echo "Do not run the DLP scanner until the policy is configured."
+
+    exit 1
+
+fi
+
+# Verify the DLP service agent is a grantee.
+if ! printf '%s\n' "$RLS_POLICIES" \
+    | grep -Fq "$DLP_SERVICE_AGENT"; then
+
+    echo "ERROR: DLP service agent is not listed as an RLS grantee."
+
+    echo "Expected service agent: $DLP_SERVICE_AGENT"
+
+    exit 1
+
+fi
+
+echo "Dedicated DLP RLS policy exists."
+echo "DLP service agent is listed as a policy grantee."
+
+
+# ==========================================================
+# 13. PASS CONFIGURATION TO PYTHON SCANNER
+# ==========================================================
+
+echo
 echo "Preparing DLP scanner configuration..."
 
-# export makes these variables available to the Python process.
-#
-# DLP_PROJECT_ID = GCP project to use.
-# DLP_DATASET_ID = BigQuery dataset to inspect.
-# DLP_TABLE_ID = BigQuery table to inspect.
-# DLP_TARGET_COLUMN = Column containing customer PII.
-# DLP_MAX_ROWS = Maximum number of records to inspect.
-# DLP_REGION = GCP region.
-
+# Pass the GCP project ID.
 export DLP_PROJECT_ID="$PROJECT_ID"
 
+# Pass the BigQuery dataset.
 export DLP_DATASET_ID="$DATASET_NAME"
 
+# Pass the BigQuery table.
 export DLP_TABLE_ID="$TABLE_NAME"
 
+# Pass the target column for configuration/validation.
 export DLP_TARGET_COLUMN="$TARGET_COLUMN"
 
+# Pass the maximum number of rows.
 export DLP_MAX_ROWS="$MAX_ROWS"
 
+# Pass the DLP region.
 export DLP_REGION="$REGION"
 
+echo "DLP scanner configuration prepared."
+
 
 # ==========================================================
-# 13. RUN PYTHON DLP SCANNER
+# 14. RUN PYTHON DLP SCANNER
 # ==========================================================
 
-echo "=========================================="
-echo "Running Python DLP Scanner..."
-echo "=========================================="
+echo
+echo "=================================================="
+echo " RUNNING PYTHON DLP SCANNER"
+echo "=================================================="
 
-# python = Execute Python interpreter.
+# Execute the Python scanner.
 #
-# "$SCANNER_FILE" = Execute src/dlp_scanner.py.
+# --location explicitly selects the DLP processing region.
 #
-# The Python scanner must read the environment variables
-# exported in the previous section.
-#
-# It should:
-# 1. Query the configured BigQuery table.
-# 2. Read the target column.
-# 3. Submit values to Sensitive Data Protection.
-# 4. Inspect for configured PII information types.
-# 5. Display a summary of findings.
+# This submits a NEW DLP inspection job.
+# It may incur additional cloud charges.
 
-python "$SCANNER_FILE"
+python "$SCANNER_FILE" \
+    --location "$REGION"
 
 
 # ==========================================================
-# 14. COMPLETION MESSAGE
+# 15. COMPLETION MESSAGE
 # ==========================================================
 
-echo "=========================================="
-echo "SENSITIVE DATA PROTECTION SCAN FINISHED"
-echo "=========================================="
+echo
+echo "=================================================="
+echo " SENSITIVE DATA PROTECTION SCAN FINISHED"
+echo "=================================================="
 
 echo "Project: $PROJECT_ID"
+echo "Dataset: $DATASET_NAME"
+echo "Table: $TABLE_NAME"
+echo "Validated column: $TARGET_COLUMN"
+echo "Maximum rows configured: $MAX_ROWS"
+echo "DLP region: $REGION"
 
-echo "Scanned table:"
-echo "$PROJECT_ID.$DATASET_NAME.$TABLE_NAME"
+echo
+echo "DLP scanner process completed successfully."
+echo "Check the Python scanner output for:"
+echo "- Final job state"
+echo "- Bytes processed"
+echo "- Sensitive information findings"
+echo "- DLP job errors"
 
-echo "Scanned column:"
-echo "$TARGET_COLUMN"
-
-echo "Maximum rows configured:"
-echo "$MAX_ROWS"
-
-echo "=========================================="
+echo "=================================================="

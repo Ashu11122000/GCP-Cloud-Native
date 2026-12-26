@@ -3,16 +3,28 @@
 
 # ==========================================================
 # PURPOSE:
-# Configure metadata governance using Google Cloud
-# Knowledge Catalog (formerly Dataplex Universal Catalog).
+# Configure business metadata governance using
+# Google Cloud Knowledge Catalog.
 #
 # This script:
-# 1. Enables the required APIs.
-# 2. Checks the existing BigQuery table.
-# 3. Creates a custom metadata Aspect Type.
-# 4. Reads business metadata from YAML configuration.
-# 5. Attaches metadata to the BigQuery table entry.
-# 6. Verifies the metadata configuration.
+# 1. Checks required command-line tools.
+# 2. Validates the metadata YAML configuration.
+# 3. Supports string and list values for the format field.
+# 4. Sets and verifies the active GCP project.
+# 5. Enables required Google Cloud APIs.
+# 6. Checks the existing BigQuery table.
+# 7. Checks the BigQuery catalog entry.
+# 8. Creates a custom Aspect Type if it does not exist.
+# 9. Generates the metadata JSON payload.
+# 10. Attaches metadata to the catalog entry.
+# 11. Verifies the attached metadata.
+#
+# IMPORTANT:
+# - Existing Aspect Types are reused.
+# - Existing Aspect Types are not overwritten.
+# - Existing catalog entries are reused.
+# - The format field accepts a string or a list.
+# - Temporary files are automatically removed.
 # ==========================================================
 
 
@@ -20,41 +32,26 @@
 # 0. BASH CONFIGURATION AND ERROR HANDLING
 # ==========================================================
 
-#!/bin/bash
-# #! = Shebang symbol.
-# /bin/bash = Bash interpreter.
+set -Eeuo pipefail
 
-set -e
-# set = Configure Bash execution.
-# -e = Stop when an eligible command fails.
-
-trap 'echo "ERROR: Catalog metadata setup failed near line $LINENO. Check the command above."' ERR
-# trap = Register an error-handling action.
-# echo = Display an error message.
-# $LINENO = Line number where the error occurred.
-# ERR = Error event.
+# Display an error message when an eligible command fails.
+trap 'status=$?; echo "ERROR: Catalog metadata setup failed near line $LINENO (exit code: $status). Check the command above."; exit "$status"' ERR
 
 
 # ==========================================================
 # 1. GCP PROJECT CONFIGURATION
 # ==========================================================
 
-# PROJECT_ID = Your Google Cloud project ID.
 PROJECT_ID="bigquery-practice-lab"
 
-# REGION = Region of your GCP resources.
 REGION="us-central1"
 
-# DATASET_NAME = Existing BigQuery dataset.
 DATASET_NAME="processed"
 
-# TABLE_NAME = Existing BigQuery table.
 TABLE_NAME="orders"
 
-# ASPECT_TYPE_ID = Unique identifier of the custom metadata template.
 ASPECT_TYPE_ID="orders-governance"
 
-# ENTRY_GROUP_ID = System entry group used for BigQuery resources.
 ENTRY_GROUP_ID="@bigquery"
 
 
@@ -62,36 +59,50 @@ ENTRY_GROUP_ID="@bigquery"
 # 2. PROJECT DIRECTORY CONFIGURATION
 # ==========================================================
 
-# BASH_SOURCE[0] = Path of the currently running script.
-# dirname = Extract the directory containing the script.
-# cd = Change directory.
-# pwd = Return the absolute directory path.
-#
-# SCRIPT_DIR = Absolute path of the scripts directory.
-
+# Find the directory containing this script.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# PROJECT_ROOT = Parent directory of the scripts folder.
+# Find the project root directory.
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-# CONFIG_DIR = Location of the project's configuration folder.
+# Find the configuration directory.
 CONFIG_DIR="$PROJECT_ROOT/config"
 
-# VALUES_FILE = Existing YAML file containing metadata values.
+# Locate the YAML metadata configuration file.
 VALUES_FILE="$CONFIG_DIR/orders_aspect_values.yaml"
 
-# TEMP_DIR = Temporary directory for generated metadata files.
+# Create a temporary directory.
 TEMP_DIR="$(mktemp -d)"
 
-# TEMPLATE_FILE = Temporary YAML file defining the metadata structure.
+# Temporary Aspect Type template.
 TEMPLATE_FILE="$TEMP_DIR/orders_aspect_template.yaml"
 
-# ASPECTS_FILE = Temporary JSON file containing metadata values.
+# Temporary JSON metadata payload.
 ASPECTS_FILE="$TEMP_DIR/orders_aspect_payload.json"
 
 
 # ==========================================================
-# 3. STARTING MESSAGE
+# 3. TEMPORARY FILE CLEANUP
+# ==========================================================
+
+# Remove temporary files when the script exits.
+cleanup() {
+
+    if [[ -n "${TEMP_DIR:-}" && -d "$TEMP_DIR" ]]; then
+
+        rm -rf "$TEMP_DIR"
+
+        echo "Temporary files cleaned up."
+
+    fi
+
+}
+
+trap cleanup EXIT
+
+
+# ==========================================================
+# 4. STARTING MESSAGE
 # ==========================================================
 
 echo "=========================================="
@@ -106,16 +117,12 @@ echo "Aspect Type: $ASPECT_TYPE_ID"
 
 
 # ==========================================================
-# 4. CHECK REQUIRED COMMAND-LINE TOOLS
+# 5. CHECK REQUIRED COMMAND-LINE TOOLS
 # ==========================================================
 
 echo "Checking required command-line tools..."
 
-# command -v = Check whether a command exists.
-# ! = Reverse the result.
-# >/dev/null = Hide normal output.
-# 2>&1 = Hide error output.
-
+# Check Google Cloud CLI.
 if ! command -v gcloud >/dev/null 2>&1; then
 
     echo "ERROR: Google Cloud CLI is not installed."
@@ -123,7 +130,7 @@ if ! command -v gcloud >/dev/null 2>&1; then
 
 fi
 
-# Check BigQuery command-line tool.
+# Check BigQuery CLI.
 if ! command -v bq >/dev/null 2>&1; then
 
     echo "ERROR: BigQuery CLI is not installed."
@@ -131,7 +138,7 @@ if ! command -v bq >/dev/null 2>&1; then
 
 fi
 
-# Check Python availability.
+# Check Python.
 if ! command -v python >/dev/null 2>&1; then
 
     echo "ERROR: Python is not installed."
@@ -139,14 +146,12 @@ if ! command -v python >/dev/null 2>&1; then
 
 fi
 
-# Check whether Python YAML support is installed.
-# import yaml = Load the PyYAML module.
-# PyYAML = Python library used to read YAML files.
-
+# Check PyYAML.
 if ! python -c "import yaml" >/dev/null 2>&1; then
 
     echo "ERROR: PyYAML is not installed."
     echo "Install it using: python -m pip install PyYAML"
+
     exit 1
 
 fi
@@ -155,18 +160,15 @@ echo "Required tools are available."
 
 
 # ==========================================================
-# 5. CHECK METADATA CONFIGURATION FILE
+# 6. CHECK METADATA CONFIGURATION FILE
 # ==========================================================
 
 echo "Checking metadata configuration file..."
 
-# -f = Check whether a regular file exists.
-# "$VALUES_FILE" = Path of orders_aspect_values.yaml.
-
-if [ ! -f "$VALUES_FILE" ]; then
+if [[ ! -f "$VALUES_FILE" ]]; then
 
     echo "ERROR: Metadata configuration file not found."
-    echo "$VALUES_FILE"
+    echo "Expected location: $VALUES_FILE"
 
     exit 1
 
@@ -176,29 +178,41 @@ echo "Metadata configuration file found."
 
 
 # ==========================================================
-# 6. CHECK REQUIRED METADATA FIELDS
+# 7. VALIDATE AND NORMALIZE METADATA CONFIGURATION
 # ==========================================================
 
 echo "Validating metadata configuration..."
 
-# Python reads the YAML file and checks the required fields.
+# This Python section:
 #
-# safe_load = Safely convert YAML into Python data.
-# isinstance = Check the data type.
-# dict = Python dictionary.
-# required_fields = List of required metadata field names.
+# 1. Reads the YAML configuration.
+# 2. Checks all required metadata fields.
+# 3. Accepts format as either a string or a list.
+# 4. Converts a list into comma-separated text.
+# 5. Saves the normalized metadata as JSON.
 #
-# Missing fields cause the script to stop.
+# The Aspect Type defines every field as a string.
+# Therefore, format must be converted into a string
+# before it is attached to the catalog entry.
 
-python - "$VALUES_FILE" <<'PYTHON'
+python - "$VALUES_FILE" "$ASPECTS_FILE" "$PROJECT_ID" "$REGION" "$ASPECT_TYPE_ID" <<'PYTHON'
+
+import json
 import sys
 import yaml
 
-file_path = sys.argv[1]
+values_file = sys.argv[1]
+output_file = sys.argv[2]
 
-with open(file_path, "r", encoding="utf-8") as file:
+project_id = sys.argv[3]
+location = sys.argv[4]
+aspect_type_id = sys.argv[5]
+
+# Read YAML configuration.
+with open(values_file, "r", encoding="utf-8") as file:
     metadata = yaml.safe_load(file)
 
+# Required metadata fields.
 required_fields = [
     "domain",
     "data_product",
@@ -208,54 +222,188 @@ required_fields = [
     "business_area"
 ]
 
+# Ensure the YAML contains a dictionary.
 if not isinstance(metadata, dict):
-    raise SystemExit("ERROR: YAML must contain a key-value mapping.")
+    raise SystemExit(
+        "ERROR: YAML must contain a key-value mapping."
+    )
 
+# Check for missing fields.
 missing_fields = [
-    field for field in required_fields
+    field
+    for field in required_fields
     if field not in metadata or metadata[field] is None
 ]
 
 if missing_fields:
     raise SystemExit(
-        "ERROR: Missing metadata fields: " + ", ".join(missing_fields)
+        "ERROR: Missing metadata fields: "
+        + ", ".join(missing_fields)
     )
 
-for field in required_fields:
-    if not isinstance(metadata[field], str) or not metadata[field].strip():
+# Validate all normal text fields.
+normal_text_fields = [
+    "domain",
+    "data_product",
+    "classification",
+    "lifecycle",
+    "business_area"
+]
+
+for field in normal_text_fields:
+
+    value = metadata[field]
+
+    if not isinstance(value, str):
         raise SystemExit(
-            f"ERROR: Metadata field '{field}' must contain non-empty text."
+            f"ERROR: Metadata field '{field}' must be text."
         )
+
+    if not value.strip():
+        raise SystemExit(
+            f"ERROR: Metadata field '{field}' cannot be empty."
+        )
+
+    metadata[field] = value.strip()
+
+# ----------------------------------------------------------
+# Special handling for the format field.
+# ----------------------------------------------------------
+#
+# Accept either:
+#
+# format: Parquet, Avro, JSON
+#
+# OR:
+#
+# format:
+#   - Parquet
+#   - Avro
+#   - JSON
+#
+# Convert both formats into one string.
+
+format_value = metadata["format"]
+
+if isinstance(format_value, str):
+
+    # Keep a string value after removing extra whitespace.
+    normalized_format = format_value.strip()
+
+elif isinstance(format_value, list):
+
+    # Ensure the list is not empty.
+    if not format_value:
+        raise SystemExit(
+            "ERROR: Metadata field 'format' cannot be an empty list."
+        )
+
+    # Validate each list item.
+    for item in format_value:
+
+        if not isinstance(item, str):
+            raise SystemExit(
+                "ERROR: Every item in the 'format' list must be text."
+            )
+
+        if not item.strip():
+            raise SystemExit(
+                "ERROR: The 'format' list contains an empty value."
+            )
+
+    # Convert the list into comma-separated text.
+    normalized_format = ", ".join(
+        item.strip() for item in format_value
+    )
+
+else:
+
+    raise SystemExit(
+        "ERROR: Metadata field 'format' must be text or a list of text values."
+    )
+
+if not normalized_format:
+    raise SystemExit(
+        "ERROR: Metadata field 'format' cannot be empty."
+    )
+
+# Replace the original value with normalized text.
+metadata["format"] = normalized_format
+
+# Keep only the fields defined by the Aspect Type.
+metadata = {
+    field: metadata[field]
+    for field in required_fields
+}
+
+# Build the fully qualified Aspect Type reference.
+aspect_reference = (
+    f"{project_id}.{location}.{aspect_type_id}"
+)
+
+# Build the metadata payload.
+payload = {
+    aspect_reference: {
+        "data": metadata
+    }
+}
+
+# Write normalized metadata to JSON.
+with open(output_file, "w", encoding="utf-8") as file:
+    json.dump(payload, file, indent=2)
 
 print("Metadata configuration is valid.")
 print("Required metadata fields found:", len(required_fields))
+print("Format value normalized:", normalized_format)
+print("Metadata JSON payload generated.")
+print("Aspect Type:", aspect_reference)
+
 PYTHON
+
+echo "Metadata validation completed."
 
 
 # ==========================================================
-# 7. SET ACTIVE GCP PROJECT
+# 8. SET AND VERIFY ACTIVE GCP PROJECT
 # ==========================================================
 
 echo "Setting active GCP project..."
 
-# gcloud = Google Cloud CLI.
-# config = Access configuration settings.
-# set = Set a configuration value.
-# project = Select active project.
-
 gcloud config set project "$PROJECT_ID"
+
+echo "Verifying GCP project access..."
+
+gcloud projects describe "$PROJECT_ID" >/dev/null
+
+echo "GCP project access verified."
 
 
 # ==========================================================
-# 8. ENABLE DATAPLEX AND BIGQUERY APIS
+# 9. CHECK AUTHENTICATED GCP ACCOUNT
+# ==========================================================
+
+echo "Checking authenticated GCP account..."
+
+ACTIVE_ACCOUNT="$(gcloud auth list \
+    --filter="status:ACTIVE" \
+    --format="value(account)")"
+
+if [[ -z "$ACTIVE_ACCOUNT" ]]; then
+
+    echo "ERROR: No active authenticated GCP account found."
+
+    exit 1
+
+fi
+
+echo "Authenticated account: $ACTIVE_ACCOUNT"
+
+
+# ==========================================================
+# 10. ENABLE REQUIRED GOOGLE CLOUD APIS
 # ==========================================================
 
 echo "Enabling required APIs..."
-
-# dataplex.googleapis.com = Knowledge Catalog and Dataplex API.
-# bigquery.googleapis.com = BigQuery API.
-#
-# --project = Specify the GCP project.
 
 gcloud services enable \
     dataplex.googleapis.com \
@@ -266,19 +414,17 @@ echo "Required APIs enabled."
 
 
 # ==========================================================
-# 9. CHECK EXISTING BIGQUERY TABLE
+# 11. CHECK EXISTING BIGQUERY TABLE
 # ==========================================================
 
 echo "Checking BigQuery table..."
 
-# bq show = Display information about an existing BigQuery resource.
-#
-# PROJECT_ID:DATASET.TABLE
-# = Fully qualified BigQuery resource identifier.
+# Fully qualified BigQuery table identifier.
+TABLE_REFERENCE="$PROJECT_ID:$DATASET_NAME.$TABLE_NAME"
 
 if ! bq show \
-    "$PROJECT_ID:$DATASET_NAME.$TABLE_NAME" \
-    > /dev/null 2>&1; then
+    "$TABLE_REFERENCE" \
+    >/dev/null 2>&1; then
 
     echo "ERROR: BigQuery table does not exist."
 
@@ -293,29 +439,21 @@ echo "BigQuery table exists."
 
 
 # ==========================================================
-# 10. GENERATE CUSTOM ASPECT TYPE TEMPLATE
+# 12. GENERATE CUSTOM ASPECT TYPE TEMPLATE
 # ==========================================================
 
 echo "Generating metadata Aspect Type template..."
 
-# cat = Display or write file contents.
-# > = Redirect output into a file.
-# "$TEMPLATE_FILE" = Temporary YAML template location.
+# Define the structure of the business metadata.
 #
-# This template defines the structure of business metadata.
-#
-# type: record = Metadata contains multiple fields.
-# recordFields = List of fields inside the metadata record.
-# index = Unique field position.
-# name = Field identifier.
-# type: string = Field value must be text.
-# annotations = Human-readable field information.
-# displayName = Friendly field name.
-# description = Explain the purpose of the field.
+# All six fields are strings.
+# The format field is normalized to a string above.
 
 cat > "$TEMPLATE_FILE" <<'YAML'
+
 name: OrdersGovernance
 type: record
+
 recordFields:
 
   - index: 1
@@ -359,37 +497,26 @@ recordFields:
     annotations:
       displayName: Business Area
       description: Business function responsible for using the data.
+
 YAML
 
 echo "Metadata template generated."
 
 
 # ==========================================================
-# 11. CREATE CUSTOM ASPECT TYPE
+# 13. CHECK AND CREATE CUSTOM ASPECT TYPE
 # ==========================================================
 
 echo "Checking custom Aspect Type..."
 
-# aspect-types describe = Check whether an Aspect Type exists.
-# "$ASPECT_TYPE_ID" = Custom metadata template identifier.
-# --location = Region of the Aspect Type.
-# --project = GCP project.
-# >/dev/null 2>&1 = Hide normal and error output.
-
 if ! gcloud dataplex aspect-types describe "$ASPECT_TYPE_ID" \
     --location="$REGION" \
     --project="$PROJECT_ID" \
-    > /dev/null 2>&1; then
+    >/dev/null 2>&1; then
 
-    echo "Creating custom Aspect Type..."
+    echo "Custom Aspect Type does not exist."
 
-    # aspect-types create = Create a metadata template.
-    # "$ASPECT_TYPE_ID" = Name of the custom Aspect Type.
-    # --location = Region where it will be created.
-    # --display-name = Human-readable name.
-    # --description = Purpose of the metadata template.
-    # --metadata-template-file-name = YAML file defining metadata fields.
-    # --project = GCP project.
+    echo "Creating Aspect Type: $ASPECT_TYPE_ID"
 
     gcloud dataplex aspect-types create "$ASPECT_TYPE_ID" \
         --location="$REGION" \
@@ -398,118 +525,67 @@ if ! gcloud dataplex aspect-types describe "$ASPECT_TYPE_ID" \
         --metadata-template-file-name="$TEMPLATE_FILE" \
         --project="$PROJECT_ID"
 
+    echo "Custom Aspect Type created successfully."
+
 else
 
     echo "Custom Aspect Type already exists."
 
-    echo "Existing template will be reused."
-    echo "It will not be automatically overwritten."
+    echo "Reusing existing Aspect Type."
+    echo "Existing template will not be overwritten."
 
 fi
 
+# Verify that the Aspect Type is available.
+gcloud dataplex aspect-types describe "$ASPECT_TYPE_ID" \
+    --location="$REGION" \
+    --project="$PROJECT_ID" \
+    >/dev/null
 
-# ==========================================================
-# 12. GENERATE ASPECT VALUES JSON
-# ==========================================================
-
-echo "Preparing metadata values..."
-
-# The BigQuery entry will receive metadata in JSON format.
-#
-# Python reads the existing YAML configuration.
-#
-# json.dump = Convert Python dictionary into JSON.
-#
-# ASPECT_TYPE_REFERENCE format:
-# PROJECT_ID.LOCATION.ASPECT_TYPE_ID
-#
-# data = Actual business metadata values.
-
-python - "$VALUES_FILE" "$ASPECTS_FILE" "$PROJECT_ID" "$REGION" "$ASPECT_TYPE_ID" <<'PYTHON'
-
-import json
-import sys
-import yaml
-
-values_file = sys.argv[1]
-output_file = sys.argv[2]
-
-project_id = sys.argv[3]
-location = sys.argv[4]
-aspect_type_id = sys.argv[5]
-
-with open(values_file, "r", encoding="utf-8") as file:
-    metadata = yaml.safe_load(file)
-
-required_fields = [
-    "domain",
-    "data_product",
-    "classification",
-    "format",
-    "lifecycle",
-    "business_area"
-]
-
-# Keep only the fields defined in the Aspect Type.
-metadata = {
-    field: metadata[field]
-    for field in required_fields
-}
-
-# Construct the custom Aspect Type reference.
-aspect_reference = (
-    f"{project_id}.{location}.{aspect_type_id}"
-)
-
-# Build the aspect payload.
-payload = {
-    aspect_reference: {
-        "data": metadata
-    }
-}
-
-# Write the JSON payload into a temporary file.
-with open(output_file, "w", encoding="utf-8") as file:
-    json.dump(payload, file, indent=2)
-
-print("Metadata JSON payload generated.")
-print("Aspect Type:", aspect_reference)
-
-PYTHON
+echo "Aspect Type verified."
 
 
 # ==========================================================
-# 13. ATTACH METADATA TO BIGQUERY CATALOG ENTRY
+# 14. CHECK BIGQUERY CATALOG ENTRY
 # ==========================================================
 
-echo "Attaching metadata to BigQuery table entry..."
+echo "Checking BigQuery Knowledge Catalog entry..."
 
-# BigQuery resources have automatically managed catalog entries.
-#
-# ENTRY_ID = Fully qualified BigQuery table entry ID.
-#
-# Format:
-# bigquery.googleapis.com/projects/PROJECT_ID/
-# datasets/DATASET_ID/tables/TABLE_ID
-
+# BigQuery system catalog entry identifier.
 ENTRY_ID="bigquery.googleapis.com/projects/$PROJECT_ID/datasets/$DATASET_NAME/tables/$TABLE_NAME"
 
-# gcloud dataplex entries update-aspects
-# = Attach or update metadata aspects on an existing catalog entry.
+if ! gcloud dataplex entries describe "$ENTRY_ID" \
+    --location="$REGION" \
+    --entry-group="$ENTRY_GROUP_ID" \
+    --project="$PROJECT_ID" \
+    >/dev/null 2>&1; then
+
+    echo "ERROR: BigQuery catalog entry was not found."
+
+    echo "Expected catalog entry:"
+    echo "$ENTRY_ID"
+
+    echo "Check the entry location and BigQuery catalog synchronization."
+
+    exit 1
+
+fi
+
+echo "BigQuery catalog entry exists."
+
+
+# ==========================================================
+# 15. ATTACH METADATA TO BIGQUERY CATALOG ENTRY
+# ==========================================================
+
+echo "Attaching metadata to BigQuery catalog entry..."
+
+# Attach or update the metadata aspect.
 #
-# "$ENTRY_ID" = BigQuery table entry.
+# ASPECTS_FILE contains the normalized JSON payload.
 #
-# --location = Catalog entry location.
-#
-# --entry-group=@bigquery
-# = Use the system-managed BigQuery entry group.
-#
-# --project = GCP project.
-#
-# --aspects = JSON file containing the metadata values.
-#
-# This command attaches the custom business metadata
-# to the existing processed.orders table entry.
+# The format field is now a string, even if the YAML
+# configuration originally contained a list.
 
 gcloud dataplex entries update-aspects "$ENTRY_ID" \
     --location="$REGION" \
@@ -521,15 +597,12 @@ echo "Business metadata attached successfully."
 
 
 # ==========================================================
-# 14. VERIFY CUSTOM ASPECT TYPE
+# 16. VERIFY CUSTOM ASPECT TYPE
 # ==========================================================
 
 echo "=========================================="
 echo "Verifying custom Aspect Type..."
 echo "=========================================="
-
-# aspect-types describe = Display the Aspect Type definition.
-# --format=yaml = Display readable YAML output.
 
 gcloud dataplex aspect-types describe "$ASPECT_TYPE_ID" \
     --location="$REGION" \
@@ -538,21 +611,12 @@ gcloud dataplex aspect-types describe "$ASPECT_TYPE_ID" \
 
 
 # ==========================================================
-# 15. VERIFY BIGQUERY CATALOG ENTRY
+# 17. VERIFY BIGQUERY CATALOG ENTRY AND METADATA
 # ==========================================================
 
 echo "=========================================="
 echo "Verifying BigQuery catalog entry..."
 echo "=========================================="
-
-# entries describe = Retrieve the catalog entry and its metadata.
-#
-# --view=FULL = Request complete entry information,
-# including its attached aspects.
-#
-# --entry-group = Identify the BigQuery system entry group.
-# --location = Catalog location.
-# --project = GCP project.
 
 gcloud dataplex entries describe "$ENTRY_ID" \
     --location="$REGION" \
@@ -563,7 +627,7 @@ gcloud dataplex entries describe "$ENTRY_ID" \
 
 
 # ==========================================================
-# 16. COMPLETION MESSAGE
+# 18. COMPLETION MESSAGE
 # ==========================================================
 
 echo "=========================================="
@@ -571,6 +635,9 @@ echo "CATALOG METADATA SETUP COMPLETED"
 echo "=========================================="
 
 echo "GCP Project: $PROJECT_ID"
+
+echo "Authenticated account:"
+echo "$ACTIVE_ACCOUNT"
 
 echo "BigQuery Table:"
 echo "$PROJECT_ID.$DATASET_NAME.$TABLE_NAME"
@@ -587,3 +654,5 @@ echo "$ENTRY_ID"
 echo "=========================================="
 echo "Metadata registration and verification completed."
 echo "=========================================="
+
+# Temporary files are removed automatically by the EXIT trap.

@@ -2,49 +2,65 @@
 #!/bin/bash
 
 # PURPOSE:
-# This script configures IAM permissions and BigQuery row-level security.
-# It controls which GCP services can access resources and which rows
-# an authorized BigQuery user can view.
+# Configure IAM permissions for Cloud Run and Dataflow.
+# Configure BigQuery analyst access and row-level security.
+#
+# PROJECT:
+# bigquery-practice-lab
+#
+# RLS:
+# The configured analyst can access only rows where region = 'NORTH'.
 
-# Stop the script when a command fails.
+# Stop when a command fails, an undefined variable is used,
+# or a command in a pipeline fails.
 set -Eeuo pipefail
 
-# Display the line number if an unexpected command fails.
-# trap is a built-in command used to execute a specific action when a particular event or signal occurs.
-trap 'echo "ERROR: Script failed near line $LINENO. Check the command above."' ERR
+# Display the line number when an unexpected command fails.
+trap 'status=$?; echo "ERROR: Script failed near line $LINENO (exit code: $status)."; exit "$status"' ERR
 
 
 # ============================================================
 # 1. GCP CONFIGURATION
 # ============================================================
 
-# Store the Google Cloud project ID.
 PROJECT_ID="bigquery-practice-lab"
-
-# Store the GCP region used by the project.
 REGION="us-central1"
 
-# Store the existing Cloud Storage bucket name.
 BUCKET_NAME="bigquery-practice-lab-data-lake"
 
-# Store the BigQuery dataset containing curated orders.
-DATASET_NAME="processed"
+# Cloud Run service account.
+CLOUD_RUN_SA="orders-cloud-run-sa@${PROJECT_ID}.iam.gserviceaccount.com"
 
-# Store the final orders table name.
-TABLE_NAME="orders"
+# Dataflow worker service account.
+DATAFLOW_SA="orders-dataflow-sa@${PROJECT_ID}.iam.gserviceaccount.com"
 
-# Store the complete BigQuery table identifier.
-BQ_TABLE="$PROJECT_ID:$DATASET_NAME.$TABLE_NAME"
+# Pub/Sub resources.
+TOPIC_NAME="orders-stream-topic"
+SUBSCRIPTION_NAME="orders-stream-sub"
 
-# Store the Dataflow streaming output table.
-DATAFLOW_OUTPUT_TABLE="raw.orders_stream_staging"
+# BigQuery datasets and tables.
+RAW_DATASET="raw"
+PROCESSED_DATASET="processed"
 
-# Store the Dataflow error output table.
-DATAFLOW_ERROR_TABLE="raw.error_records"
+PROCESSED_TABLE="orders"
+STREAM_TABLE="orders_stream_staging"
+ERROR_TABLE="error_records"
 
-# Display the beginning of the security setup.
+# Complete BigQuery table identifiers.
+BQ_PROCESSED_TABLE="${PROJECT_ID}:${PROCESSED_DATASET}.${PROCESSED_TABLE}"
+BQ_STREAM_TABLE="${PROJECT_ID}:${RAW_DATASET}.${STREAM_TABLE}"
+BQ_ERROR_TABLE="${PROJECT_ID}:${RAW_DATASET}.${ERROR_TABLE}"
+
+# Row-level security configuration.
+RLS_POLICY_NAME="north_region_analyst_policy"
+RLS_REGION="NORTH"
+
+# Use the active Google account as the analyst by default.
+# You can override this variable before running the script.
+RLS_USER_EMAIL="${RLS_USER_EMAIL:-}"
+
 echo "================================================"
-echo "Starting governance and security setup..."
+echo "STARTING IAM AND BIGQUERY SECURITY SETUP"
 echo "================================================"
 
 
@@ -52,324 +68,378 @@ echo "================================================"
 # 2. CHECK REQUIRED COMMAND-LINE TOOLS
 # ============================================================
 
-# Check whether Google Cloud CLI is installed.
-# command -v gcloud - checks whether gcloud command exists and is accessible.
-# ! - means not. It reverses the result.
-# >/dev/null - redirects normal output to /dev/null which means it hides the output.
-# 2>&1 - redirect error output to the same destination as normal output which means hides error messages too.
-if ! command -v gcloud >/dev/null 2>&1; then
-    echo "ERROR: Google Cloud CLI (gcloud) is not installed."
-    exit 1
-fi
+for COMMAND in gcloud bq; do
+    if ! command -v "$COMMAND" >/dev/null 2>&1; then
+        echo "ERROR: Required command not found: $COMMAND"
+        exit 1
+    fi
+done
 
-# Check whether BigQuery CLI is installed.
-if ! command -v bq >/dev/null 2>&1; then
-    echo "ERROR: BigQuery CLI (bq) is not installed."
-    exit 1
-fi
-
-# Display a message when both tools are available.
 echo "Required command-line tools are available."
 
 
 # ============================================================
-# 3. CHECK GCP AUTHENTICATION AND PROJECT ACCESS
+# 3. VERIFY GCP AUTHENTICATION
 # ============================================================
 
-# Retrieve the currently active authenticated Google account.
-ACTIVE_ACCOUNT=$(gcloud auth list --filter="status:ACTIVE" --format="value(account)")
+ACTIVE_ACCOUNT=$(gcloud auth list \
+    --filter="status:ACTIVE" \
+    --format="value(account)")
 
-# Check whether an active Google account exists.
 if [[ -z "$ACTIVE_ACCOUNT" ]]; then
-    echo "ERROR: No active GCP account found."
+    echo "ERROR: No active Google account found."
     echo "Run: gcloud auth login"
     exit 1
 fi
 
-# Verify that the authenticated account can access the project.
+# Use the active account when no separate analyst is specified.
+if [[ -z "$RLS_USER_EMAIL" ]]; then
+    RLS_USER_EMAIL="$ACTIVE_ACCOUNT"
+fi
+
+# Basic validation of the analyst email.
+if [[ "$RLS_USER_EMAIL" != *@* ]]; then
+    echo "ERROR: RLS_USER_EMAIL is not a valid email address."
+    exit 1
+fi
+
+# Verify project access.
 gcloud projects describe "$PROJECT_ID" >/dev/null
 
-# Set the active GCP project for subsequent commands.
+# Configure the active project.
 gcloud config set project "$PROJECT_ID"
 
-# Display the authenticated account and project.
 echo "Authenticated account: $ACTIVE_ACCOUNT"
-echo "Active GCP project: $PROJECT_ID"
+echo "Project: $PROJECT_ID"
+echo "RLS analyst: $RLS_USER_EMAIL"
 
 
 # ============================================================
-# 4. CHECK REQUIRED ENVIRONMENT VARIABLES
+# 4. CREATE SERVICE ACCOUNTS IF THEY DO NOT EXIST
 # ============================================================
 
-# CLOUD_RUN_SA identifies the service account used by Cloud Run.
-# It must be provided before running this script.
-CLOUD_RUN_SA="${CLOUD_RUN_SA:-}"
+# This function checks whether a service account exists.
+# If it does not exist, the function creates it.
+ensure_service_account() {
 
-# DATAFLOW_SA identifies the service account used by Dataflow workers.
-# It must be provided before running this script.
-DATAFLOW_SA="${DATAFLOW_SA:-}"
+    local SERVICE_ACCOUNT_EMAIL="$1"
+    local DISPLAY_NAME="$2"
 
-# RLS_USER_EMAIL identifies the analyst who will receive filtered access.
-# It must be provided before running this script.
-RLS_USER_EMAIL="${RLS_USER_EMAIL:-}"
+    # Extract the service account ID from its email address.
+    local SERVICE_ACCOUNT_ID="${SERVICE_ACCOUNT_EMAIL%@*}"
 
-# Stop if the Cloud Run service account variable is empty.
-if [[ -z "$CLOUD_RUN_SA" ]]; then
-    echo "ERROR: Set CLOUD_RUN_SA to your Cloud Run service account email."
-    exit 1
-fi
+    if gcloud iam service-accounts describe \
+        "$SERVICE_ACCOUNT_EMAIL" \
+        --project="$PROJECT_ID" >/dev/null 2>&1; then
 
-# Stop if the Dataflow service account variable is empty.
-if [[ -z "$DATAFLOW_SA" ]]; then
-    echo "ERROR: Set DATAFLOW_SA to your Dataflow worker service account email."
-    exit 1
-fi
+        echo "Service account already exists: $SERVICE_ACCOUNT_EMAIL"
 
-# Stop if the BigQuery analyst email variable is empty.
-if [[ -z "$RLS_USER_EMAIL" ]]; then
-    echo "ERROR: Set RLS_USER_EMAIL to the analyst's Google account email."
-    exit 1
-fi
+    else
 
-# Display a message when all three variables are provided.
-echo "Required service account and analyst variables are configured."
+        echo "Creating service account: $SERVICE_ACCOUNT_EMAIL"
 
+        gcloud iam service-accounts create "$SERVICE_ACCOUNT_ID" \
+            --project="$PROJECT_ID" \
+            --display-name="$DISPLAY_NAME"
 
-# ============================================================
-# 5. VERIFY SERVICE ACCOUNTS
-# ============================================================
+        # Allow a short time for the new account to become available.
+        sleep 5
 
-# Check whether the Cloud Run service account exists in this project.
-gcloud iam service-accounts describe "$CLOUD_RUN_SA" \
-    --project="$PROJECT_ID" >/dev/null
+        # Verify that creation succeeded.
+        gcloud iam service-accounts describe \
+            "$SERVICE_ACCOUNT_EMAIL" \
+            --project="$PROJECT_ID" >/dev/null
+    fi
+}
 
-# Check whether the Dataflow service account exists in this project.
-gcloud iam service-accounts describe "$DATAFLOW_SA" \
-    --project="$PROJECT_ID" >/dev/null
+# Verify or create Cloud Run service account.
+ensure_service_account \
+    "$CLOUD_RUN_SA" \
+    "Orders Cloud Run Service Account"
 
-# Display a message when both service accounts are found.
-echo "Cloud Run and Dataflow service accounts are available."
+# Verify or create Dataflow service account.
+ensure_service_account \
+    "$DATAFLOW_SA" \
+    "Orders Dataflow Worker Service Account"
+
+echo "Service accounts are available."
 
 
 # ============================================================
-# 6. GRANT CLOUD RUN PUB/SUB PERMISSION
+# 5. VERIFY PUB/SUB RESOURCES
 # ============================================================
 
-# Store the Pub/Sub topic name used by the Cloud Run producer.
-TOPIC_NAME="orders-stream-topic"
-
-# Verify that the Pub/Sub topic exists.
+# Verify the Pub/Sub topic.
 gcloud pubsub topics describe "$TOPIC_NAME" \
     --project="$PROJECT_ID" >/dev/null
 
-# Grant the Cloud Run service account permission to publish messages.
-# This permission is applied only to the required Pub/Sub topic.
+# Verify the Pub/Sub subscription.
+gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME" \
+    --project="$PROJECT_ID" >/dev/null
+
+echo "Pub/Sub topic and subscription are available."
+
+
+# ============================================================
+# 6. VERIFY CLOUD STORAGE BUCKET
+# ============================================================
+
+# Verify the existing data lake bucket.
+gcloud storage buckets describe "gs://$BUCKET_NAME" \
+    --project="$PROJECT_ID" >/dev/null
+
+echo "Cloud Storage bucket is available."
+
+
+# ============================================================
+# 7. VERIFY BIGQUERY DATASETS AND TABLES
+# ============================================================
+
+# Verify the raw dataset.
+bq --project_id="$PROJECT_ID" \
+    --location="$REGION" \
+    show --dataset "$PROJECT_ID:$RAW_DATASET" >/dev/null
+
+# Verify the processed dataset.
+bq --project_id="$PROJECT_ID" \
+    --location="$REGION" \
+    show --dataset "$PROJECT_ID:$PROCESSED_DATASET" >/dev/null
+
+# Verify the processed orders table.
+bq --project_id="$PROJECT_ID" \
+    show "$BQ_PROCESSED_TABLE" >/dev/null
+
+# Verify the Dataflow streaming staging table.
+bq --project_id="$PROJECT_ID" \
+    show "$BQ_STREAM_TABLE" >/dev/null
+
+# Verify the Dataflow error table.
+bq --project_id="$PROJECT_ID" \
+    show "$BQ_ERROR_TABLE" >/dev/null
+
+echo "Required BigQuery datasets and tables are available."
+
+
+# ============================================================
+# 8. GRANT CLOUD RUN PUB/SUB PERMISSION
+# ============================================================
+
+# Allow Cloud Run to publish messages to the streaming topic.
 gcloud pubsub topics add-iam-policy-binding "$TOPIC_NAME" \
     --project="$PROJECT_ID" \
     --member="serviceAccount:$CLOUD_RUN_SA" \
     --role="roles/pubsub.publisher" \
     --quiet
 
-# Display a message after granting publisher permission.
 echo "Cloud Run Pub/Sub publisher permission configured."
 
 
 # ============================================================
-# 7. GRANT DATAFLOW WORKER PERMISSIONS
+# 9. GRANT DATAFLOW PROJECT-LEVEL PERMISSIONS
 # ============================================================
 
-# Store the Pub/Sub subscription name consumed by Dataflow.
-SUBSCRIPTION_NAME="orders-stream-sub"
-
-# Verify that the Pub/Sub subscription exists.
-gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME" \
-    --project="$PROJECT_ID" >/dev/null
-
-# Grant the Dataflow service account permission to execute Dataflow workers.
-# This role is granted at project level because Dataflow workers use
-# multiple project resources while running.
+# Allow the Dataflow service account to execute Dataflow workers.
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
     --member="serviceAccount:$DATAFLOW_SA" \
     --role="roles/dataflow.worker" \
     --quiet
 
-# Grant the Dataflow service account permission to create BigQuery jobs.
-# This permission is required for BigQuery operations performed by the pipeline.
+# Allow Dataflow to create BigQuery jobs.
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
     --member="serviceAccount:$DATAFLOW_SA" \
     --role="roles/bigquery.jobUser" \
     --quiet
 
-# Grant the Dataflow service account permission to read messages
-# from the specific Pub/Sub subscription.
+echo "Dataflow project-level permissions configured."
+
+
+# ============================================================
+# 10. GRANT DATAFLOW PUB/SUB PERMISSIONS
+# ============================================================
+
+# Allow Dataflow to consume messages from the subscription.
 gcloud pubsub subscriptions add-iam-policy-binding "$SUBSCRIPTION_NAME" \
     --project="$PROJECT_ID" \
     --member="serviceAccount:$DATAFLOW_SA" \
     --role="roles/pubsub.subscriber" \
     --quiet
 
-# Display a message after configuring Dataflow execution and Pub/Sub access.
-echo "Dataflow worker and Pub/Sub subscriber permissions configured."
+# Allow Dataflow to inspect subscription configuration.
+gcloud pubsub subscriptions add-iam-policy-binding "$SUBSCRIPTION_NAME" \
+    --project="$PROJECT_ID" \
+    --member="serviceAccount:$DATAFLOW_SA" \
+    --role="roles/pubsub.viewer" \
+    --quiet
+
+echo "Dataflow Pub/Sub permissions configured."
 
 
 # ============================================================
-# 8. GRANT DATAFLOW BIGQUERY TABLE PERMISSIONS
+# 11. GRANT DATAFLOW BIGQUERY TABLE PERMISSIONS
 # ============================================================
 
-# Store the fully qualified BigQuery streaming staging table identifier.
-BQ_STREAM_TABLE="$PROJECT_ID:raw.orders_stream_staging"
-
-# Store the fully qualified BigQuery error table identifier.
-BQ_ERROR_TABLE="$PROJECT_ID:raw.error_records"
-
-# Grant Dataflow permission to write records into the streaming staging table.
+# Allow Dataflow to write streaming records.
 bq add-iam-policy-binding \
     --member="serviceAccount:$DATAFLOW_SA" \
     --role="roles/bigquery.dataEditor" \
     "$BQ_STREAM_TABLE"
 
-# Grant Dataflow permission to write error records into the error table.
+# Allow Dataflow to write invalid records and errors.
 bq add-iam-policy-binding \
     --member="serviceAccount:$DATAFLOW_SA" \
     --role="roles/bigquery.dataEditor" \
     "$BQ_ERROR_TABLE"
 
-# Display a message after granting BigQuery write permissions.
 echo "Dataflow BigQuery table permissions configured."
 
 
 # ============================================================
-# 9. GRANT DATAFLOW CLOUD STORAGE PERMISSION
+# 12. GRANT DATAFLOW CLOUD STORAGE PERMISSION
 # ============================================================
 
-# Grant Dataflow access to create, read, update and delete objects
-# in the specific bucket used for temporary and staging files.
+# Allow Dataflow to manage temporary and staging objects
+# in the project data lake bucket.
 gcloud storage buckets add-iam-policy-binding "gs://$BUCKET_NAME" \
     --member="serviceAccount:$DATAFLOW_SA" \
     --role="roles/storage.objectAdmin" \
     --project="$PROJECT_ID"
 
-# Display a message after granting bucket-level access.
-echo "Dataflow Cloud Storage bucket permission configured."
+echo "Dataflow Cloud Storage permission configured."
 
 
 # ============================================================
-# 10. CHECK THE PROCESSED BIGQUERY TABLE
+# 13. GRANT DEPLOYMENT ACCOUNT SERVICE ACCOUNT ACCESS
 # ============================================================
 
-# Verify that the processed BigQuery dataset exists.
-bq --project_id="$PROJECT_ID" \
-    --location="$REGION" \
-    show --dataset "$PROJECT_ID:$DATASET_NAME" >/dev/null
+# Allow the authenticated deployment account to attach
+# the Cloud Run service account to a service.
+gcloud iam service-accounts add-iam-policy-binding "$CLOUD_RUN_SA" \
+    --project="$PROJECT_ID" \
+    --member="user:$ACTIVE_ACCOUNT" \
+    --role="roles/iam.serviceAccountUser" \
+    --quiet
 
-# Display a message when the dataset exists.
-echo "Processed BigQuery dataset is available."
+# Allow the authenticated deployment account to attach
+# the Dataflow worker service account to a job.
+gcloud iam service-accounts add-iam-policy-binding "$DATAFLOW_SA" \
+    --project="$PROJECT_ID" \
+    --member="user:$ACTIVE_ACCOUNT" \
+    --role="roles/iam.serviceAccountUser" \
+    --quiet
 
-# Display the schema and metadata of the processed orders table.
-bq --project_id="$PROJECT_ID" \
-    show "$BQ_TABLE"
-
-# Display a message after checking the table.
-echo "Processed orders table is available."
+echo "Deployment account service account permissions configured."
 
 
 # ============================================================
-# 11. GRANT ANALYST BIGQUERY QUERY PERMISSION
+# 14. GRANT ANALYST BIGQUERY PERMISSIONS
 # ============================================================
 
-# Grant the analyst permission to create BigQuery query jobs.
-# This permission is granted at project level.
+# Allow the analyst to execute BigQuery queries.
 gcloud projects add-iam-policy-binding "$PROJECT_ID" \
     --member="user:$RLS_USER_EMAIL" \
     --role="roles/bigquery.jobUser" \
     --quiet
 
-# Grant the analyst permission to read the processed orders table.
-# Row-level security will filter the rows visible to this user.
+# Allow the analyst to read the processed orders table.
+# The row access policy will filter the visible records.
 bq add-iam-policy-binding \
     --member="user:$RLS_USER_EMAIL" \
     --role="roles/bigquery.dataViewer" \
-    "$BQ_TABLE"
+    "$BQ_PROCESSED_TABLE"
 
-# Display a message after granting analyst query and table access.
-echo "Analyst BigQuery query and table permissions configured."
+echo "Analyst BigQuery permissions configured."
 
 
 # ============================================================
-# 12. CREATE OR REPLACE ROW-LEVEL SECURITY POLICY
+# 15. CREATE NORTH REGION ROW-LEVEL SECURITY POLICY
 # ============================================================
 
-# Display a message before creating the row-level security policy.
-echo "Creating BigQuery row-level security policy..."
+echo "Creating North region row-level security policy..."
 
-# Create or update the policy named region_access_policy.
-# The analyst will only see rows where region equals West.
+# Remove the specific legacy policy from the original script.
+# That policy filtered for West and could conflict with the
+# intended North-region access policy.
 bq query \
     --project_id="$PROJECT_ID" \
     --location="$REGION" \
     --use_legacy_sql=false \
     "
-    CREATE OR REPLACE ROW ACCESS POLICY region_access_policy
-    ON \`$PROJECT_ID.$DATASET_NAME.$TABLE_NAME\`
-    GRANT TO ('user:$RLS_USER_EMAIL')
-    FILTER USING (region = 'West');
+    DROP ROW ACCESS POLICY IF EXISTS region_access_policy
+    ON \`$PROJECT_ID.$PROCESSED_DATASET.$PROCESSED_TABLE\`;
     "
 
-# Display a message after the SQL command succeeds.
-echo "Row-level security policy created or updated."
+# Create or update the intended North-region policy.
+bq query \
+    --project_id="$PROJECT_ID" \
+    --location="$REGION" \
+    --use_legacy_sql=false \
+    "
+    CREATE OR REPLACE ROW ACCESS POLICY $RLS_POLICY_NAME
+    ON \`$PROJECT_ID.$PROCESSED_DATASET.$PROCESSED_TABLE\`
+    GRANT TO ('user:$RLS_USER_EMAIL')
+    FILTER USING (region = '$RLS_REGION');
+    "
+
+echo "North region row-level security policy configured."
 
 
 # ============================================================
-# 13. VERIFY ROW-LEVEL SECURITY POLICY
+# 16. VERIFY ROW-LEVEL SECURITY POLICY
 # ============================================================
 
-# Display a message before checking the policy.
-echo "Verifying BigQuery row-level security policy..."
+echo "Verifying row-level security policy..."
 
-# Query BigQuery metadata to retrieve the policy configuration.
+# INFORMATION_SCHEMA provides the policy name and filter predicate.
+# It does not provide the grantee list.
 bq query \
     --project_id="$PROJECT_ID" \
     --location="$REGION" \
     --use_legacy_sql=false \
     "
     SELECT
-        policy_name,
-        grantee_list,
+        table_name,
+        row_access_policy_name,
         filter_predicate
     FROM
-        \`$PROJECT_ID.$DATASET_NAME.INFORMATION_SCHEMA.ROW_ACCESS_POLICIES\`
+        \`$PROJECT_ID.$PROCESSED_DATASET.INFORMATION_SCHEMA.ROW_ACCESS_POLICIES\`
     WHERE
-        table_name = '$TABLE_NAME';
+        table_name = '$PROCESSED_TABLE'
+        AND row_access_policy_name = '$RLS_POLICY_NAME';
     "
 
-# Display a message after the verification query succeeds.
-echo "Row-level security verification query completed."
+# List the table's row access policies.
+# This provides a separate check of the policy configuration.
+bq ls --row_access_policies \
+    "$PROJECT_ID:$PROCESSED_DATASET.$PROCESSED_TABLE"
+
+echo "Row-level security verification completed."
 
 
 # ============================================================
-# 14. DISPLAY FINAL SECURITY CONFIGURATION
+# 17. DISPLAY FINAL SECURITY CONFIGURATION
 # ============================================================
 
-# Print a separator for easier reading.
+echo "================================================"
+echo "GOVERNANCE AND SECURITY SETUP COMPLETED"
 echo "================================================"
 
-# Display the final completion message.
-echo "GOVERNANCE AND SECURITY SETUP SCRIPT FINISHED"
+echo "Project: $PROJECT_ID"
+echo "Region: $REGION"
 
-# Display the Cloud Run service account.
 echo "Cloud Run service account: $CLOUD_RUN_SA"
-
-# Display the Dataflow worker service account.
 echo "Dataflow service account: $DATAFLOW_SA"
 
-# Display the analyst who received filtered access.
+echo "Pub/Sub topic: $TOPIC_NAME"
+echo "Pub/Sub subscription: $SUBSCRIPTION_NAME"
+
+echo "Processed table: $BQ_PROCESSED_TABLE"
+echo "Streaming table: $BQ_STREAM_TABLE"
+echo "Error table: $BQ_ERROR_TABLE"
+
 echo "RLS analyst: $RLS_USER_EMAIL"
+echo "RLS policy: $RLS_POLICY_NAME"
+echo "Allowed region: $RLS_REGION"
 
-# Display the BigQuery table protected by row-level security.
-echo "Protected BigQuery table: $BQ_TABLE"
-
-# Display the row filter configured for the analyst.
-echo "Allowed region: West"
-
-# Print the final separator.
+echo "================================================"
+echo "SCRIPT FINISHED SUCCESSFULLY"
 echo "================================================"
