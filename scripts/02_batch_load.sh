@@ -2,7 +2,7 @@
 #!/bin/bash
 
 # ============================================================
-# FILE: 02_batch_ingestion.sh
+# FILE: 02_batch_load.sh
 # PROJECT: GCP Cloud-Native Data Platform
 #
 # PURPOSE:
@@ -24,13 +24,16 @@
 #                              orders_batch_staging
 #
 # IMPORTANT:
-# 1. This script uploads files to Google Cloud Storage.
-# 2. It creates the BigQuery dataset if it does not exist.
-# 3. It loads Parquet first and Avro second.
-# 4. WRITE_TRUNCATE replaces existing table data.
-# 5. WRITE_APPEND adds the Avro records to the table.
+# 1. Uploads Parquet and Avro files to GCS.
+# 2. Creates the BigQuery raw dataset if necessary.
+# 3. Loads Parquet first and Avro second.
+# 4. --replace replaces existing table data.
+# 5. Omitting --replace appends Avro records.
+# 6. Configures the Python runtime used by the BigQuery CLI.
 #
-# RUN ONLY AFTER REVIEWING THE OVERWRITE WARNING.
+# WARNING:
+# Re-running this script replaces the existing staging table
+# contents with Parquet data before appending Avro data.
 # ============================================================
 
 
@@ -58,16 +61,16 @@ trap 'echo "ERROR: Batch ingestion failed near line $LINENO."' ERR
 # Store the GCP project ID.
 PROJECT_ID="bigquery-practice-lab"
 
-# Define the GCP region where BigQuery resources are located.
+# Define the GCP region.
 REGION="us-central1"
 
 # Store the existing Cloud Storage bucket name.
 BUCKET_NAME="bigquery-practice-lab-data-lake"
 
-# Define the BigQuery dataset where raw batch data is stored.
+# Define the BigQuery dataset.
 DATASET_NAME="raw"
 
-# Define the BigQuery staging table name.
+# Define the BigQuery staging table.
 TABLE_NAME="orders_batch_staging"
 
 # Define the local Parquet file path.
@@ -76,20 +79,24 @@ PARQUET_FILE="data/orders_batch.parquet"
 # Define the local Avro file path.
 AVRO_FILE="data/orders_batch.avro"
 
-# Define the GCS folder where both batch files will be uploaded.
+# Define the GCS destination folder.
 GCS_BATCH_PATH="gs://$BUCKET_NAME/batch/"
 
 # Define the complete BigQuery table identifier.
 # Format: PROJECT_ID:DATASET_NAME.TABLE_NAME
 BQ_TABLE="$PROJECT_ID:$DATASET_NAME.$TABLE_NAME"
 
-# Display the beginning of the ingestion process.
+# Define the complete BigQuery SQL table identifier.
+BQ_SQL_TABLE="$PROJECT_ID.$DATASET_NAME.$TABLE_NAME"
+
+
+# Display the beginning of ingestion.
 echo ""
 echo "============================================================"
 echo "Starting GCP batch data ingestion..."
 echo "============================================================"
 
-# Display the selected project and region.
+# Display the selected configuration.
 echo "Project: $PROJECT_ID"
 echo "Region:  $REGION"
 echo "Bucket:  $BUCKET_NAME"
@@ -102,38 +109,93 @@ echo "Table:   $TABLE_NAME"
 # ============================================================
 
 # Check whether Google Cloud CLI is installed.
-# >/dev/null - Hides normal output
-# 2>&1 - redirects error output to the same destination as normal output, which is /dev/null
 if ! command -v gcloud >/dev/null 2>&1; then
 
-    # Display an error if gcloud is unavailable.
     echo "ERROR: Google Cloud CLI is not installed."
-
-    # Stop the script with an error status.
     exit 1
 
 fi
 
-# Check whether the BigQuery CLI is installed.
+# Check whether BigQuery CLI is installed.
 if ! command -v bq >/dev/null 2>&1; then
 
-    # Display an error if bq is unavailable.
     echo "ERROR: BigQuery CLI is not installed."
-
-    # Stop the script with an error status.
     exit 1
 
 fi
 
-# Display successful tool verification.
+# Confirm that both tools are available.
 echo "Google Cloud CLI and BigQuery CLI verified."
 
 
 # ============================================================
-# STEP 4: VERIFY GOOGLE CLOUD AUTHENTICATION
+# STEP 4: CONFIGURE PYTHON FOR GOOGLE CLOUD CLI
 # ============================================================
 
-# Retrieve the currently active authenticated GCP account.
+# Find the Python executable available in Git Bash.
+#
+# Prefer python, then try python3 if necessary.
+
+PYTHON_EXECUTABLE=""
+
+if command -v python >/dev/null 2>&1; then
+
+    PYTHON_EXECUTABLE="$(command -v python)"
+
+elif command -v python3 >/dev/null 2>&1; then
+
+    PYTHON_EXECUTABLE="$(command -v python3)"
+
+else
+
+    echo "ERROR: Python was not found in Git Bash."
+    echo "Activate your Python virtual environment first."
+    exit 1
+
+fi
+
+# Verify that the discovered Python executable works.
+echo ""
+echo "Checking Python runtime..."
+
+"$PYTHON_EXECUTABLE" --version
+
+# Convert the Git Bash Python path into a Windows path.
+if command -v cygpath >/dev/null 2>&1; then
+
+    CLOUDSDK_PYTHON_PATH="$(cygpath -w "$PYTHON_EXECUTABLE")"
+
+else
+
+    CLOUDSDK_PYTHON_PATH="$PYTHON_EXECUTABLE"
+
+fi
+
+# Tell Google Cloud CLI which Python executable to use.
+#
+# This prevents errors such as:
+# python3.14: command not found
+
+export CLOUDSDK_PYTHON="$CLOUDSDK_PYTHON_PATH"
+
+# Display the configured Python executable.
+echo "Configured Cloud SDK Python runtime:"
+echo "$CLOUDSDK_PYTHON"
+
+# Test the BigQuery CLI before performing cloud operations.
+echo ""
+echo "Checking BigQuery CLI Python compatibility..."
+
+bq version
+
+echo "BigQuery CLI runtime verified."
+
+
+# ============================================================
+# STEP 5: VERIFY GOOGLE CLOUD AUTHENTICATION
+# ============================================================
+
+# Retrieve the active authenticated GCP account.
 ACTIVE_ACCOUNT=$(
     gcloud auth list \
         --filter="status:ACTIVE" \
@@ -143,13 +205,8 @@ ACTIVE_ACCOUNT=$(
 # Check whether the active account variable is empty.
 if [[ -z "$ACTIVE_ACCOUNT" ]]; then
 
-    # Display an authentication error.
     echo "ERROR: No active GCP account found."
-
-    # Ask the user to authenticate.
     echo "Run: gcloud auth login"
-
-    # Stop the script.
     exit 1
 
 fi
@@ -159,43 +216,34 @@ echo "GCP authentication verified."
 
 
 # ============================================================
-# STEP 5: CONFIGURE AND VERIFY ACTIVE GCP PROJECT
+# STEP 6: CONFIGURE AND VERIFY ACTIVE GCP PROJECT
 # ============================================================
 
 # Set the required GCP project as the active project.
 gcloud config set project "$PROJECT_ID"
 
-# Check whether the authenticated account can access the project.
-# Output is hidden because only the command's success or failure
-# matters here.
+# Verify access to the selected GCP project.
 gcloud projects describe "$PROJECT_ID" >/dev/null
 
-# Display successful project verification.
 echo "GCP project access verified."
 
 
 # ============================================================
-# STEP 6: CHECK LOCAL BATCH FILES
+# STEP 7: CHECK LOCAL BATCH FILES
 # ============================================================
 
-# Check whether the Parquet file exists in the local project.
+# Check whether the Parquet file exists.
 if [[ ! -f "$PARQUET_FILE" ]]; then
 
-    # Display the missing Parquet file path.
     echo "ERROR: Parquet file not found: $PARQUET_FILE"
-
-    # Stop before attempting any upload.
     exit 1
 
 fi
 
-# Check whether the Avro file exists in the local project.
+# Check whether the Avro file exists.
 if [[ ! -f "$AVRO_FILE" ]]; then
 
-    # Display the missing Avro file path.
     echo "ERROR: Avro file not found: $AVRO_FILE"
-
-    # Stop before attempting any upload.
     exit 1
 
 fi
@@ -203,238 +251,213 @@ fi
 # Confirm that both local files exist.
 echo "Both Parquet and Avro files found."
 
-# Display the sizes of both local files.
+# Display the sizes of both files.
 ls -lh "$PARQUET_FILE" "$AVRO_FILE"
 
 
 # ============================================================
-# STEP 7: VERIFY CLOUD STORAGE BUCKET
+# STEP 8: VERIFY CLOUD STORAGE BUCKET
 # ============================================================
 
-# Check whether the specified GCS bucket exists and is accessible.
-#
-# >/dev/null hides normal output.
-# 2>&1 hides error output.
-# ! reverses the command's success/failure result.
-
+# Check whether the GCS bucket exists and is accessible.
 if ! gcloud storage buckets describe \
     "gs://$BUCKET_NAME" >/dev/null 2>&1; then
 
-    # Display an error if the bucket cannot be accessed.
     echo "ERROR: GCS bucket does not exist or is not accessible."
-
-    # Ask the user to check the bucket name and permissions.
     echo "Check: gs://$BUCKET_NAME"
-
-    # Stop the script.
     exit 1
 
 fi
 
-# Display successful bucket verification.
 echo "Cloud Storage bucket verified."
 
 
 # ============================================================
-# STEP 8: UPLOAD PARQUET FILE TO CLOUD STORAGE
+# STEP 9: UPLOAD PARQUET FILE TO CLOUD STORAGE
 # ============================================================
 
-# Display the beginning of the Parquet upload.
 echo ""
 echo "Uploading Parquet file to GCS..."
 
-# Upload the local Parquet file to the batch folder in GCS.
+# Upload the Parquet file to the GCS batch folder.
 #
-# Source: local Parquet file.
-# Destination: GCS bucket/batch/ folder.
-#
-# If an object with the same name already exists,
-# this upload replaces that object.
+# An existing object with the same name is replaced.
 
 gcloud storage cp \
     "$PARQUET_FILE" \
     "$GCS_BATCH_PATH"
 
-# Display successful Parquet upload.
 echo "Parquet file uploaded successfully."
 
 
 # ============================================================
-# STEP 9: UPLOAD AVRO FILE TO CLOUD STORAGE
+# STEP 10: UPLOAD AVRO FILE TO CLOUD STORAGE
 # ============================================================
 
-# Display the beginning of the Avro upload.
 echo ""
 echo "Uploading Avro file to GCS..."
 
-# Upload the local Avro file to the same GCS batch folder.
+# Upload the Avro file to the GCS batch folder.
 #
-# Source: local Avro file.
-# Destination: GCS bucket/batch/ folder.
-#
-# If an object with the same name already exists,
-# this upload replaces that object.
+# An existing object with the same name is replaced.
 
 gcloud storage cp \
     "$AVRO_FILE" \
     "$GCS_BATCH_PATH"
 
-# Display successful Avro upload.
 echo "Avro file uploaded successfully."
 
 
 # ============================================================
-# STEP 10: VERIFY UPLOADED FILES IN GCS
+# STEP 11: VERIFY UPLOADED FILES IN GCS
 # ============================================================
 
-# List the two expected files in the GCS batch folder.
-#
-# This confirms that both uploaded objects are accessible.
+# List both uploaded files to verify their availability.
 
 gcloud storage ls \
     "gs://$BUCKET_NAME/batch/orders_batch.parquet" \
     "gs://$BUCKET_NAME/batch/orders_batch.avro"
 
-# Display successful GCS upload verification.
 echo "Both batch files verified in GCS."
 
 
 # ============================================================
-# STEP 11: CHECK BIGQUERY DATASET
+# STEP 12: CHECK BIGQUERY DATASET
 # ============================================================
 
 # Check whether the raw BigQuery dataset already exists.
-#
-# --project_id specifies the GCP project.
-# --location specifies the dataset's location.
-# --dataset identifies the resource as a dataset.
-#
-# Output is hidden because we only need to know whether
-# the dataset exists and is accessible.
 
 if ! bq --project_id="$PROJECT_ID" \
     --location="$REGION" \
     show --dataset "$PROJECT_ID:$DATASET_NAME" \
     >/dev/null 2>&1; then
 
-    # Display a message that the dataset needs to be created.
+    # Create the dataset if it does not exist.
     echo "BigQuery dataset does not exist. Creating it..."
 
-    # Create the raw BigQuery dataset.
     bq --project_id="$PROJECT_ID" \
         --location="$REGION" \
         mk --dataset "$PROJECT_ID:$DATASET_NAME"
 
 else
 
-    # Display a message if the dataset already exists.
     echo "BigQuery raw dataset already exists."
 
 fi
 
-# Confirm that the dataset is available.
 echo "BigQuery dataset verified."
 
 
 # ============================================================
-# STEP 12: LOAD PARQUET DATA INTO BIGQUERY
+# STEP 13: LOAD PARQUET DATA INTO BIGQUERY
 # ============================================================
 
-# Display the beginning of the Parquet loading process.
 echo ""
 echo "Loading Parquet data into BigQuery..."
 
-# Load the Parquet file from GCS into the BigQuery staging table.
+# Load Parquet data into the staging table.
+#
+# --source_format=PARQUET:
+# Identifies the source file format.
+#
+# --autodetect:
+# Lets BigQuery detect the table schema.
+#
+# --replace:
+# Replaces existing table data with Parquet records.
+#
+# This is the BigQuery CLI equivalent of replacing
+# the destination table's existing contents.
+
 bq --project_id="$PROJECT_ID" \
     --location="$REGION" \
     load \
-
-    # Specify that the source file format is Parquet.
     --source_format=PARQUET \
-
-    # Let BigQuery automatically detect the Parquet schema.
     --autodetect \
-
-    # IMPORTANT:
-    # Replace the existing table contents with the Parquet data.
-    --write_disposition=WRITE_TRUNCATE \
-
-    # Specify the destination BigQuery staging table.
+    --replace \
     "$BQ_TABLE" \
-
-    # Specify the Parquet file's GCS location.
     "gs://$BUCKET_NAME/batch/orders_batch.parquet"
 
-# Display successful Parquet loading.
 echo "Parquet data loaded into BigQuery."
 
 
 # ============================================================
-# STEP 13: APPEND AVRO DATA INTO BIGQUERY
+# STEP 14: APPEND AVRO DATA INTO BIGQUERY
 # ============================================================
 
-# Display the beginning of the Avro loading process.
 echo ""
 echo "Loading Avro data into BigQuery..."
 
-# Load the Avro file from GCS into the same BigQuery table.
+# Load Avro data into the same staging table.
+#
+# --source_format=AVRO:
+# Identifies the source file format.
+#
+# No --replace flag is used.
+#
+# Existing Parquet records are preserved.
+# Avro records are appended to the staging table.
+#
+# BigQuery reads the schema from the Avro file.
+
 bq --project_id="$PROJECT_ID" \
     --location="$REGION" \
     load \
-
-    # Specify that the source file format is Avro.
     --source_format=AVRO \
-
-    # Append Avro records to the existing Parquet records.
-    --write_disposition=WRITE_APPEND \
-
-    # Use the same destination table as the Parquet load.
     "$BQ_TABLE" \
-
-    # Specify the Avro file's GCS location.
     "gs://$BUCKET_NAME/batch/orders_batch.avro"
 
-# Display successful Avro loading.
 echo "Avro data appended into BigQuery."
 
 
 # ============================================================
-# STEP 14: VERIFY BIGQUERY STAGING TABLE
+# STEP 15: VERIFY BIGQUERY STAGING TABLE
 # ============================================================
 
-# Display the beginning of BigQuery table verification.
 echo ""
 echo "Checking BigQuery staging table..."
 
-# Retrieve the table metadata.
-# This confirms that the destination table exists and is accessible.
-
+# Retrieve the BigQuery table metadata.
 bq --project_id="$PROJECT_ID" \
     --location="$REGION" \
     show "$BQ_TABLE"
 
-# Display the number of records currently in the table.
+echo "BigQuery staging table verified."
+
+
+# ============================================================
+# STEP 16: VERIFY TOTAL RECORD COUNT
+# ============================================================
+
 echo ""
 echo "Checking total records in the staging table..."
 
+# Count all records loaded from Parquet and Avro.
 bq --project_id="$PROJECT_ID" \
     query \
     --location="$REGION" \
     --use_legacy_sql=false \
     "SELECT COUNT(*) AS total_records
-     FROM \`$PROJECT_ID.$DATASET_NAME.$TABLE_NAME\`"
+     FROM \`$BQ_SQL_TABLE\`"
 
-# Display successful batch ingestion.
+
+# ============================================================
+# STEP 17: DISPLAY FINAL INGESTION SUMMARY
+# ============================================================
+
 echo ""
 echo "============================================================"
 echo "BATCH INGESTION COMPLETED SUCCESSFULLY!"
 echo "============================================================"
 
-# Display the final source and destination information.
 echo "Parquet source: $PARQUET_FILE"
 echo "Avro source:    $AVRO_FILE"
 echo "GCS location:   $GCS_BATCH_PATH"
 echo "BigQuery table: $BQ_TABLE"
+
+echo ""
+echo "Expected record count: 8 (4 Parquet + 4 Avro)"
+echo "Verify the actual count displayed above."
 
 
 # ============================================================

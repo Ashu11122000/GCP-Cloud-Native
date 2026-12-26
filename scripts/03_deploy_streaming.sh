@@ -1,456 +1,1051 @@
 
 #!/bin/bash
 
-# PURPOSE:
-# This script deploys the streaming ingestion application and starts
-# the Apache Beam streaming pipeline on Google Cloud Dataflow.
+# ============================================================
+# PURPOSE
+# ============================================================
+# 1. Validate the local environment and existing GCP resources.
+# 2. Create or verify Pub/Sub schema, topic and subscription.
+# 3. Create dedicated Cloud Run and Dataflow service accounts.
+# 4. Configure IAM permissions.
+# 5. Build and push the Cloud Run Docker image.
+# 6. Deploy the FastAPI application to Cloud Run.
+# 7. Optionally submit the Apache Beam streaming pipeline.
+#
+# IMPORTANT:
+# This script performs real Google Cloud operations.
+#
+# Cloud Run, Artifact Registry, BigQuery and Dataflow can incur
+# charges. A streaming Dataflow job can run continuously.
+#
+# Type DEPLOY to begin.
+# Type START_DATAFLOW separately to submit the Dataflow job.
+# ============================================================
 
-# Stop the script if a command fails.
+
+# ============================================================
+# 0. SCRIPT SAFETY SETTINGS
+# ============================================================
+
 set -Eeuo pipefail
 
-# Display an error message if an unexpected command fails.
-trap 'echo "ERROR: Script failed near line $LINENO. Check the command above."' ERR
+# Configure Google Cloud CLI and BigQuery CLI to use
+# the actual Windows Python executable.
 
+PYTHON_EXECUTABLE="$(python -c 'import sys; print(sys.executable)')"
 
-# ============================================================
-# 1. GCP CONFIGURATION
-# ============================================================
-
-# Store the GCP project ID.
-PROJECT_ID="bigquery-practice-lab"
-
-# Store the GCP region used by Cloud Run, Artifact Registry and Dataflow.
-REGION="us-central1"
-
-# Store the existing Google Cloud Storage bucket name.
-BUCKET_NAME="bigquery-practice-lab-data-lake"
-
-# Store the Cloud Run service name.
-SERVICE_NAME="orders-ingestion-api"
-
-# Store the Pub/Sub topic name.
-TOPIC_NAME="orders-stream-topic"
-
-# Store the Pub/Sub subscription name.
-SUBSCRIPTION_NAME="orders-stream-sub"
-
-# Store the Pub/Sub Avro schema ID.
-SCHEMA_NAME="orders-event-schema"
-
-# Store the local Avro schema definition file.
-SCHEMA_FILE="schemas/order_event.avsc"
-
-# Store the Artifact Registry repository name.
-REPOSITORY_NAME="orders-platform-repo"
-
-# Store the Docker image name.
-IMAGE_NAME="orders-ingestion-api"
-
-# Store the BigQuery dataset name.
-DATASET_NAME="raw"
-
-# Store the BigQuery streaming staging table name.
-OUTPUT_TABLE="orders_stream_staging"
-
-# Store the BigQuery error table name.
-ERROR_TABLE="error_records"
-
-# Construct the complete BigQuery table identifiers.
-BQ_OUTPUT_TABLE="$PROJECT_ID:$DATASET_NAME.$OUTPUT_TABLE"
-BQ_ERROR_TABLE="$PROJECT_ID:$DATASET_NAME.$ERROR_TABLE"
-
-# Display the beginning of the deployment process.
-echo "================================================"
-echo "Starting streaming deployment..."
-echo "================================================"
-
-
-# ============================================================
-# 2. CHECK REQUIRED LOCAL COMMANDS
-# ============================================================
-
-# Check whether Google Cloud CLI is installed and accessible.
-if ! command -v gcloud >/dev/null 2>&1; then
-    echo "ERROR: Google Cloud CLI (gcloud) is not installed."
+if [[ -z "$PYTHON_EXECUTABLE" || ! -f "$PYTHON_EXECUTABLE" ]]; then
+    echo "ERROR: Could not locate the active Python executable."
     exit 1
 fi
 
-# Check whether Docker is installed and accessible.
+CLOUDSDK_PYTHON="$(cygpath -w "$PYTHON_EXECUTABLE")"
+export CLOUDSDK_PYTHON
+
+echo "Google Cloud CLI Python: $CLOUDSDK_PYTHON"
+
+# Display the line number when an unexpected command fails.
+trap 'status=$?; echo "ERROR: Deployment failed near line $LINENO (exit code: $status)."; exit "$status"' ERR
+
+# Temporary file is created later, after checking mktemp.
+SCHEMA_TEMP_FILE=""
+
+# Remove temporary files when the script exits.
+cleanup() {
+    if [[ -n "$SCHEMA_TEMP_FILE" && -f "$SCHEMA_TEMP_FILE" ]]; then
+        rm -f "$SCHEMA_TEMP_FILE"
+    fi
+}
+
+trap cleanup EXIT
+
+
+# ============================================================
+# 1. GCP PROJECT CONFIGURATION
+# ============================================================
+
+PROJECT_ID="bigquery-practice-lab"
+REGION="us-central1"
+
+# Existing Cloud Storage data lake.
+BUCKET_NAME="bigquery-practice-lab-data-lake"
+
+# Cloud Run service.
+SERVICE_NAME="orders-ingestion-api"
+
+# Pub/Sub resources.
+TOPIC_NAME="orders-stream-topic"
+SUBSCRIPTION_NAME="orders-stream-sub"
+SCHEMA_NAME="orders-event-schema"
+
+# Local Avro schema.
+SCHEMA_FILE="schemas/order_event.avsc"
+
+# Artifact Registry.
+REPOSITORY_NAME="orders-platform-repo"
+IMAGE_NAME="orders-ingestion-api"
+
+# BigQuery resources.
+DATASET_NAME="raw"
+OUTPUT_TABLE="orders_stream_staging"
+ERROR_TABLE="error_records"
+
+# Fully qualified BigQuery table identifiers.
+BQ_OUTPUT_TABLE="$PROJECT_ID:$DATASET_NAME.$OUTPUT_TABLE"
+BQ_ERROR_TABLE="$PROJECT_ID:$DATASET_NAME.$ERROR_TABLE"
+
+# Fully qualified Pub/Sub resource identifiers.
+TOPIC_RESOURCE="projects/$PROJECT_ID/topics/$TOPIC_NAME"
+SUBSCRIPTION_RESOURCE="projects/$PROJECT_ID/subscriptions/$SUBSCRIPTION_NAME"
+
+
+# ============================================================
+# 2. SERVICE ACCOUNT CONFIGURATION
+# ============================================================
+
+# Dedicated Cloud Run runtime identity.
+CLOUD_RUN_SA_NAME="orders-cloud-run-sa"
+
+# Dedicated Dataflow worker identity.
+DATAFLOW_SA_NAME="orders-dataflow-sa"
+
+# Complete service account email addresses.
+CLOUD_RUN_SA="$CLOUD_RUN_SA_NAME@$PROJECT_ID.iam.gserviceaccount.com"
+DATAFLOW_SA="$DATAFLOW_SA_NAME@$PROJECT_ID.iam.gserviceaccount.com"
+
+
+# ============================================================
+# 3. LOCAL DEPENDENCIES AND DEPLOYMENT SETTINGS
+# ============================================================
+
+# Cloud Run dependencies.
+CLOUD_RUN_REQUIREMENTS="requirements-cloud-run.txt"
+
+# Dataflow dependencies.
+DATAFLOW_REQUIREMENTS="requirements-dataflow.txt"
+
+# Dockerfile and Python source files.
+DOCKERFILE="src/cloud_run_producer/Dockerfile"
+CLOUD_RUN_MAIN="src/cloud_run_producer/main.py"
+DATAFLOW_PIPELINE="src/dataflow_pipeline/pipeline.py"
+
+# Python for Cloud Run source validation.
+CLOUD_RUN_PYTHON="python"
+
+# Previously tested isolated Dataflow environment.
+DATAFLOW_PYTHON="./.venv-dataflow-test/Scripts/python.exe"
+
+# Cloud Run scaling configuration.
+CLOUD_RUN_MAX_INSTANCES=2
+CLOUD_RUN_MIN_INSTANCES=0
+
+# Cloud Run resource configuration.
+CLOUD_RUN_MEMORY="512Mi"
+CLOUD_RUN_CPU=1
+
+# Dataflow scaling configuration.
+DATAFLOW_MAX_WORKERS=1
+DATAFLOW_MACHINE_TYPE="e2-standard-2"
+DATAFLOW_DISK_SIZE_GB=30
+
+# Cloud Run authentication.
+# false = Authentication required.
+# true  = Public access.
+ALLOW_UNAUTHENTICATED="false"
+
+
+# ============================================================
+# 4. DISPLAY CONFIGURATION
+# ============================================================
+
+echo
+echo "============================================================"
+echo "ORDERS STREAMING DEPLOYMENT"
+echo "============================================================"
+
+echo "Project:                    $PROJECT_ID"
+echo "Region:                     $REGION"
+echo "Cloud Storage bucket:       $BUCKET_NAME"
+echo "Cloud Run service:          $SERVICE_NAME"
+echo "Cloud Run service account:  $CLOUD_RUN_SA"
+echo "Dataflow service account:   $DATAFLOW_SA"
+echo "Pub/Sub schema:             $SCHEMA_NAME"
+echo "Pub/Sub topic:              $TOPIC_NAME"
+echo "Pub/Sub subscription:       $SUBSCRIPTION_NAME"
+echo "BigQuery output:            $BQ_OUTPUT_TABLE"
+echo "BigQuery errors:            $BQ_ERROR_TABLE"
+echo "Cloud Run max instances:    $CLOUD_RUN_MAX_INSTANCES"
+echo "Cloud Run min instances:    $CLOUD_RUN_MIN_INSTANCES"
+echo "Dataflow max workers:       $DATAFLOW_MAX_WORKERS"
+echo "Dataflow machine:           $DATAFLOW_MACHINE_TYPE"
+echo "Anonymous Cloud Run access: $ALLOW_UNAUTHENTICATED"
+
+echo "============================================================"
+echo
+echo "WARNING: This script will create or modify GCP resources."
+echo "It will build and deploy a Cloud Run container."
+echo
+echo "Type DEPLOY to continue. Any other input will cancel."
+
+read -r -p "Confirmation: " DEPLOY_CONFIRMATION
+
+if [[ "$DEPLOY_CONFIRMATION" != "DEPLOY" ]]; then
+    echo "Deployment cancelled. No GCP deployment operations were started."
+    exit 0
+fi
+
+
+# ============================================================
+# 5. CHECK REQUIRED LOCAL COMMANDS
+# ============================================================
+
+# Verify Google Cloud CLI.
+if ! command -v gcloud >/dev/null 2>&1; then
+    echo "ERROR: gcloud is not installed."
+    exit 1
+fi
+
+# Verify BigQuery CLI.
+if ! command -v bq >/dev/null 2>&1; then
+    echo "ERROR: BigQuery CLI is not installed."
+    exit 1
+fi
+
+# Verify Docker.
 if ! command -v docker >/dev/null 2>&1; then
     echo "ERROR: Docker is not installed."
     exit 1
 fi
 
-# Check whether Python is installed and accessible.
-if ! command -v python >/dev/null 2>&1; then
-    echo "ERROR: Python is not installed or not available in PATH."
+# Verify Cloud Run Python.
+if ! command -v "$CLOUD_RUN_PYTHON" >/dev/null 2>&1; then
+    echo "ERROR: Cloud Run Python is not available."
     exit 1
 fi
 
-# Check whether the BigQuery command-line tool is installed.
-if ! command -v bq >/dev/null 2>&1; then
-    echo "ERROR: BigQuery CLI (bq) is not installed."
+# Verify required shell utilities.
+for TOOL in mktemp grep date; do
+    if ! command -v "$TOOL" >/dev/null 2>&1; then
+        echo "ERROR: Required command is missing: $TOOL"
+        exit 1
+    fi
+done
+
+# Verify that Docker Engine is running.
+if ! docker info >/dev/null 2>&1; then
+    echo "ERROR: Docker Engine is not running."
+    echo "Start Docker Desktop and try again."
     exit 1
 fi
 
-# Display a message when all required commands are available.
-echo "All required local commands are available."
+echo "Required local commands are available."
+echo "Docker Engine is running."
 
 
 # ============================================================
-# 3. CHECK REQUIRED LOCAL PROJECT FILES
+# 6. CHECK REQUIRED PROJECT FILES
 # ============================================================
 
-# Check whether the root dependency file exists.
-if [[ ! -f "requirements.txt" ]]; then
-    echo "ERROR: Root requirements.txt not found."
+# Check Cloud Run requirements.
+if [[ ! -f "$CLOUD_RUN_REQUIREMENTS" ]]; then
+    echo "ERROR: Missing $CLOUD_RUN_REQUIREMENTS"
     exit 1
 fi
 
-# Check whether the Cloud Run application exists.
-if [[ ! -f "src/cloud_run_producer/main.py" ]]; then
-    echo "ERROR: Cloud Run main.py not found."
+# Check Dataflow requirements.
+if [[ ! -f "$DATAFLOW_REQUIREMENTS" ]]; then
+    echo "ERROR: Missing $DATAFLOW_REQUIREMENTS"
     exit 1
 fi
 
-# Check whether the Cloud Run Dockerfile exists.
-if [[ ! -f "src/cloud_run_producer/Dockerfile" ]]; then
-    echo "ERROR: Cloud Run Dockerfile not found."
+# Check Cloud Run source.
+if [[ ! -f "$CLOUD_RUN_MAIN" ]]; then
+    echo "ERROR: Missing $CLOUD_RUN_MAIN"
     exit 1
 fi
 
-# Check whether the Dataflow pipeline exists.
-if [[ ! -f "src/dataflow_pipeline/pipeline.py" ]]; then
-    echo "ERROR: Dataflow pipeline.py not found."
+# Check Dockerfile.
+if [[ ! -f "$DOCKERFILE" ]]; then
+    echo "ERROR: Missing $DOCKERFILE"
     exit 1
 fi
 
-# Check whether the Pub/Sub Avro schema file exists.
+# Check Dataflow source.
+if [[ ! -f "$DATAFLOW_PIPELINE" ]]; then
+    echo "ERROR: Missing $DATAFLOW_PIPELINE"
+    exit 1
+fi
+
+# Check Pub/Sub schema.
 if [[ ! -f "$SCHEMA_FILE" ]]; then
-    echo "ERROR: Pub/Sub Avro schema file not found: $SCHEMA_FILE"
+    echo "ERROR: Missing $SCHEMA_FILE"
     exit 1
 fi
 
-# Display a message when all required project files exist.
-echo "All required project files are available."
+# Check isolated Dataflow Python environment.
+if [[ ! -x "$DATAFLOW_PYTHON" ]]; then
+    echo "ERROR: Dataflow Python environment was not found:"
+    echo "$DATAFLOW_PYTHON"
+    exit 1
+fi
+
+# Compile Cloud Run source.
+"$CLOUD_RUN_PYTHON" -m py_compile "$CLOUD_RUN_MAIN"
+
+# Compile Dataflow source.
+"$DATAFLOW_PYTHON" -m py_compile "$DATAFLOW_PIPELINE"
+
+echo "Required project files verified."
+echo "Python compilation passed."
 
 
 # ============================================================
-# 4. CHECK GCP AUTHENTICATION AND PROJECT ACCESS
+# 7. CHECK PYTHON AND APACHE BEAM VERSIONS
 # ============================================================
 
-# Get the currently active Google Cloud authenticated account.
-ACTIVE_ACCOUNT=$(gcloud auth list --filter="status:ACTIVE" --format="value(account)")
+# Read the isolated Dataflow Python version.
+DATAFLOW_PYTHON_VERSION=$(
+    "$DATAFLOW_PYTHON" -c \
+        'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")'
+)
 
-# Stop if no Google account is currently authenticated.
+# Read the installed Apache Beam version.
+DATAFLOW_BEAM_VERSION=$(
+    "$DATAFLOW_PYTHON" -c \
+        'import apache_beam as beam; print(beam.__version__)'
+)
+
+echo "Dataflow Python version: $DATAFLOW_PYTHON_VERSION"
+echo "Apache Beam version:    $DATAFLOW_BEAM_VERSION"
+
+# Verify the expected Beam version for this project.
+if [[ "$DATAFLOW_BEAM_VERSION" != "2.78.0" ]]; then
+    echo "ERROR: Expected Apache Beam 2.78.0."
+    echo "Installed version: $DATAFLOW_BEAM_VERSION"
+    exit 1
+fi
+
+# The tested Beam 2.78.0 environment supports Python 3.11-3.14.
+case "$DATAFLOW_PYTHON_VERSION" in
+    3.11|3.12|3.13|3.14)
+        echo "Dataflow Python version is supported by Beam 2.78.0."
+        ;;
+    *)
+        echo "ERROR: Unexpected Dataflow Python version."
+        exit 1
+        ;;
+esac
+
+
+# ============================================================
+# 8. CHECK GCP AUTHENTICATION AND PROJECT
+# ============================================================
+
+# Find the currently active authenticated account.
+ACTIVE_ACCOUNT=$(
+    gcloud auth list \
+        --filter="status:ACTIVE" \
+        --format="value(account)"
+)
+
+# Stop if no account is authenticated.
 if [[ -z "$ACTIVE_ACCOUNT" ]]; then
     echo "ERROR: No active GCP account found."
     echo "Run: gcloud auth login"
     exit 1
 fi
 
-# Verify that the authenticated account can access the GCP project.
+# Determine the IAM member type.
+if [[ "$ACTIVE_ACCOUNT" == *.gserviceaccount.com ]]; then
+    ACTIVE_MEMBER="serviceAccount:$ACTIVE_ACCOUNT"
+else
+    ACTIVE_MEMBER="user:$ACTIVE_ACCOUNT"
+fi
+
+# Verify project access.
 gcloud projects describe "$PROJECT_ID" >/dev/null
 
-# Set the active GCP project for subsequent commands.
+# Configure the active project and region.
 gcloud config set project "$PROJECT_ID"
-
-# Set the default Compute region.
 gcloud config set compute/region "$REGION"
-
-# Set the default Cloud Run region.
 gcloud config set run/region "$REGION"
 
-# Display the project configuration.
-echo "Active GCP account: $ACTIVE_ACCOUNT"
-echo "Active GCP project: $PROJECT_ID"
-echo "Active GCP region: $REGION"
+# Retrieve the project number.
+PROJECT_NUMBER=$(
+    gcloud projects describe "$PROJECT_ID" \
+        --format="value(projectNumber)"
+)
 
-
-# ============================================================
-# 5. CHECK CLOUD STORAGE BUCKET
-# ============================================================
-
-# Verify that the existing Data Lake bucket is accessible.
-if ! gcloud storage buckets describe "gs://$BUCKET_NAME" --project="$PROJECT_ID" >/dev/null 2>&1; then
-    echo "ERROR: GCS bucket gs://$BUCKET_NAME does not exist or is inaccessible."
+if [[ -z "$PROJECT_NUMBER" ]]; then
+    echo "ERROR: Could not retrieve the project number."
     exit 1
 fi
 
-# Display a message when the bucket is available.
-echo "Cloud Storage bucket is available."
+# Google-managed service agent identities.
+DATAFLOW_SERVICE_AGENT="service-$PROJECT_NUMBER@dataflow-service-producer-prod.iam.gserviceaccount.com"
+
+COMPUTE_SERVICE_AGENT="service-$PROJECT_NUMBER@compute-system.iam.gserviceaccount.com"
+
+echo "Authenticated account: $ACTIVE_ACCOUNT"
+echo "Project number: $PROJECT_NUMBER"
+echo "Project access verified."
 
 
 # ============================================================
-# 6. CHECK BIGQUERY DATASET AND TABLES
+# 9. VERIFY GOOGLE-MANAGED SERVICE AGENT ROLES
 # ============================================================
 
-# Verify that the raw BigQuery dataset exists.
-if ! bq --project_id="$PROJECT_ID" --location="$REGION" show --dataset "$PROJECT_ID:$DATASET_NAME" >/dev/null 2>&1; then
-    echo "ERROR: BigQuery dataset $DATASET_NAME does not exist."
-    echo "Run the BigQuery DDL setup before deploying streaming."
+# Inspect project-level IAM role bindings.
+DATAFLOW_AGENT_ROLES=$(
+    gcloud projects get-iam-policy "$PROJECT_ID" \
+        --flatten="bindings[].members" \
+        --filter="bindings.members:$DATAFLOW_SERVICE_AGENT" \
+        --format="value(bindings.role)"
+)
+
+COMPUTE_AGENT_ROLES=$(
+    gcloud projects get-iam-policy "$PROJECT_ID" \
+        --flatten="bindings[].members" \
+        --filter="bindings.members:$COMPUTE_SERVICE_AGENT" \
+        --format="value(bindings.role)"
+)
+
+# Verify the Dataflow service agent role.
+if ! grep -Fxq "roles/dataflow.serviceAgent" <<< "$DATAFLOW_AGENT_ROLES"; then
+    echo "ERROR: Dataflow service agent role is missing."
     exit 1
 fi
 
-# Verify that the streaming staging table exists.
-if ! bq --project_id="$PROJECT_ID" show "$BQ_OUTPUT_TABLE" >/dev/null 2>&1; then
-    echo "ERROR: BigQuery table $BQ_OUTPUT_TABLE does not exist."
+# Verify the Compute service agent role.
+if ! grep -Fxq "roles/compute.serviceAgent" <<< "$COMPUTE_AGENT_ROLES"; then
+    echo "ERROR: Compute service agent role is missing."
     exit 1
 fi
 
-# Verify that the error table exists.
-if ! bq --project_id="$PROJECT_ID" show "$BQ_ERROR_TABLE" >/dev/null 2>&1; then
-    echo "ERROR: BigQuery table $BQ_ERROR_TABLE does not exist."
-    exit 1
-fi
-
-# Display a message when the required BigQuery tables exist.
-echo "BigQuery dataset and streaming tables are available."
+echo "Dataflow service agent role verified."
+echo "Compute service agent role verified."
 
 
 # ============================================================
-# 7. CREATE OR VERIFY PUB/SUB AVRO SCHEMA
+# 10. VERIFY CLOUD STORAGE BUCKET
 # ============================================================
 
-# Check whether the Pub/Sub schema already exists.
-if ! gcloud pubsub schemas describe "$SCHEMA_NAME" --project="$PROJECT_ID" >/dev/null 2>&1; then
+gcloud storage buckets describe \
+    "gs://$BUCKET_NAME" \
+    --project="$PROJECT_ID" >/dev/null
 
-    # Create an Avro schema using the local .avsc definition file.
+echo "Cloud Storage bucket verified."
+
+
+# ============================================================
+# 11. VERIFY BIGQUERY DATASET AND TABLES
+# ============================================================
+
+# Verify the raw dataset.
+bq --project_id="$PROJECT_ID" \
+   --location="$REGION" \
+   show --dataset "$PROJECT_ID:$DATASET_NAME" >/dev/null
+
+# Verify the streaming staging table.
+bq --project_id="$PROJECT_ID" \
+   show "$BQ_OUTPUT_TABLE" >/dev/null
+
+# Verify the error table.
+bq --project_id="$PROJECT_ID" \
+   show "$BQ_ERROR_TABLE" >/dev/null
+
+echo "BigQuery dataset and tables verified."
+
+
+# ============================================================
+# 12. CREATE OR VERIFY SERVICE ACCOUNTS
+# ============================================================
+
+create_service_account() {
+
+    local SA_NAME="$1"
+    local SA_EMAIL="$2"
+    local DISPLAY_NAME="$3"
+    local ALL_SERVICE_ACCOUNTS
+    local DISABLED_STATUS
+
+    # List service accounts.
+    # If listing fails, set -e stops the script instead of
+    # incorrectly assuming that the account does not exist.
+    ALL_SERVICE_ACCOUNTS=$(
+        gcloud iam service-accounts list \
+            --project="$PROJECT_ID" \
+            --format="value(email)"
+    )
+
+    # Check whether the requested account exists.
+    if grep -Fxq "$SA_EMAIL" <<< "$ALL_SERVICE_ACCOUNTS"; then
+
+        echo "Service account already exists: $SA_EMAIL"
+
+        # Verify that the existing account is enabled.
+        DISABLED_STATUS=$(
+            gcloud iam service-accounts describe "$SA_EMAIL" \
+                --project="$PROJECT_ID" \
+                --format="value(disabled)"
+        )
+
+        if [[ "${DISABLED_STATUS,,}" == "true" ]]; then
+            echo "ERROR: Service account is disabled: $SA_EMAIL"
+            exit 1
+        fi
+
+    else
+
+        # Create the dedicated service account.
+        gcloud iam service-accounts create "$SA_NAME" \
+            --display-name="$DISPLAY_NAME" \
+            --project="$PROJECT_ID"
+
+        echo "Created service account: $SA_EMAIL"
+
+    fi
+}
+
+# Create or verify Cloud Run runtime identity.
+create_service_account \
+    "$CLOUD_RUN_SA_NAME" \
+    "$CLOUD_RUN_SA" \
+    "Orders Cloud Run Publisher"
+
+# Create or verify Dataflow worker identity.
+create_service_account \
+    "$DATAFLOW_SA_NAME" \
+    "$DATAFLOW_SA" \
+    "Orders Dataflow Worker"
+
+echo "Dedicated service accounts verified."
+
+
+# ============================================================
+# 13. CREATE TEMPORARY SCHEMA FILE
+# ============================================================
+
+SCHEMA_TEMP_FILE="$(mktemp)"
+
+echo "Temporary schema file created."
+
+
+# ============================================================
+# 14. VERIFY PUB/SUB AVRO SCHEMA
+# ============================================================
+
+if gcloud pubsub schemas describe "$SCHEMA_NAME" \
+    --project="$PROJECT_ID" >/dev/null 2>&1; then
+
+    echo "Pub/Sub schema already exists."
+
+    # Retrieve the remote schema definition as JSON.
+    gcloud pubsub schemas describe "$SCHEMA_NAME" \
+        --project="$PROJECT_ID" \
+        --format=json > "$SCHEMA_TEMP_FILE"
+
+    # Compare schema structure while ignoring documentation.
+    "$CLOUD_RUN_PYTHON" - "$SCHEMA_FILE" "$SCHEMA_TEMP_FILE" <<'PY'
+import json
+import sys
+
+
+def remove_documentation(value):
+    """Remove Avro documentation fields recursively."""
+
+    if isinstance(value, dict):
+        return {
+            key: remove_documentation(item)
+            for key, item in value.items()
+            if key != "doc"
+        }
+
+    if isinstance(value, list):
+        return [
+            remove_documentation(item)
+            for item in value
+        ]
+
+    return value
+
+
+local_file = sys.argv[1]
+remote_file = sys.argv[2]
+
+# Read the local Avro schema.
+with open(local_file, "r", encoding="utf-8") as file:
+    local_schema = json.load(file)
+
+# Read the remote Pub/Sub schema document.
+with open(remote_file, "r", encoding="utf-8") as file:
+    remote_document = json.load(file)
+
+# The Pub/Sub schema definition is stored as a JSON string.
+remote_definition = remote_document.get("definition")
+
+if not remote_definition:
+    raise SystemExit(
+        "ERROR: Existing Pub/Sub schema has no definition."
+    )
+
+# Parse the remote Avro definition.
+remote_schema = json.loads(remote_definition)
+
+# Remove documentation before comparing structures.
+local_normalized = remove_documentation(local_schema)
+remote_normalized = remove_documentation(remote_schema)
+
+# Stop if the actual schema structures differ.
+if local_normalized != remote_normalized:
+    raise SystemExit(
+        "ERROR: Local and remote Avro schema structures differ. "
+        "Review the definitions before deployment."
+    )
+
+print("Local and remote Avro schema structures match.")
+print("Documentation differences were ignored.")
+PY
+
+else
+
+    # Create the schema only if it does not already exist.
     gcloud pubsub schemas create "$SCHEMA_NAME" \
         --type=avro \
         --definition-file="$SCHEMA_FILE" \
         --project="$PROJECT_ID"
 
-    # Display a message after schema creation.
     echo "Pub/Sub Avro schema created."
 
-else
-
-    # Display a message when the schema already exists.
-    echo "Pub/Sub Avro schema already exists."
-
-    # Note that an existing schema is not automatically replaced.
-    echo "Check that the existing schema definition matches $SCHEMA_FILE."
 fi
 
 
 # ============================================================
-# 8. CREATE OR VERIFY PUB/SUB TOPIC
+# 15. CREATE OR VERIFY PUB/SUB TOPIC
 # ============================================================
 
-# Check whether the Pub/Sub topic already exists.
-if ! gcloud pubsub topics describe "$TOPIC_NAME" --project="$PROJECT_ID" >/dev/null 2>&1; then
+if gcloud pubsub topics describe "$TOPIC_NAME" \
+    --project="$PROJECT_ID" >/dev/null 2>&1; then
 
-    # Create the topic and attach the Avro schema using JSON encoding.
+    # Retrieve the topic's attached schema.
+    TOPIC_SCHEMA=$(
+        gcloud pubsub topics describe "$TOPIC_NAME" \
+            --project="$PROJECT_ID" \
+            --format="value(schemaSettings.schema)"
+    )
+
+    # Retrieve the message encoding.
+    TOPIC_ENCODING=$(
+        gcloud pubsub topics describe "$TOPIC_NAME" \
+            --project="$PROJECT_ID" \
+            --format="value(schemaSettings.encoding)"
+    )
+
+    # Verify the schema attachment.
+    if [[ "$TOPIC_SCHEMA" != *"/schemas/$SCHEMA_NAME" ]]; then
+        echo "ERROR: Existing topic has an unexpected schema."
+        echo "Expected schema: $SCHEMA_NAME"
+        echo "Actual schema: $TOPIC_SCHEMA"
+        exit 1
+    fi
+
+    # Verify JSON encoding.
+    if [[ "${TOPIC_ENCODING^^}" != "JSON" ]]; then
+        echo "ERROR: Existing topic does not use JSON encoding."
+        echo "Actual encoding: $TOPIC_ENCODING"
+        exit 1
+    fi
+
+    echo "Existing Pub/Sub topic verified."
+
+else
+
+    # Create a topic attached to the Avro schema.
     gcloud pubsub topics create "$TOPIC_NAME" \
         --schema="$SCHEMA_NAME" \
         --message-encoding=JSON \
         --project="$PROJECT_ID"
 
-    # Display a message after topic creation.
-    echo "Schema-bound Pub/Sub topic created."
+    echo "Pub/Sub topic created."
 
-else
-
-    # Retrieve the schema attached to the existing topic.
-    TOPIC_SCHEMA=$(gcloud pubsub topics describe "$TOPIC_NAME" --project="$PROJECT_ID" --format="value(schemaSettings.schema)")
-
-    # Verify that the existing topic is attached to the expected schema.
-    if [[ "$TOPIC_SCHEMA" != *"/schemas/$SCHEMA_NAME" ]]; then
-        echo "ERROR: Existing Pub/Sub topic is not attached to $SCHEMA_NAME."
-        echo "Review the existing topic configuration before continuing."
-        exit 1
-    fi
-
-    # Retrieve the message encoding configured on the existing topic.
-    TOPIC_ENCODING=$(gcloud pubsub topics describe "$TOPIC_NAME" --project="$PROJECT_ID" --format="value(schemaSettings.encoding)")
-
-    # Verify that the topic uses JSON message encoding.
-    if [[ "${TOPIC_ENCODING^^}" != "JSON" ]]; then
-        echo "ERROR: Existing Pub/Sub topic does not use JSON encoding."
-        exit 1
-    fi
-
-    # Display a message when the topic configuration is correct.
-    echo "Existing schema-bound Pub/Sub topic is correctly configured."
 fi
 
 
 # ============================================================
-# 9. CREATE OR VERIFY PUB/SUB SUBSCRIPTION
+# 16. CREATE OR VERIFY PUB/SUB SUBSCRIPTION
 # ============================================================
 
-# Check whether the Pub/Sub subscription already exists.
-if ! gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME" --project="$PROJECT_ID" >/dev/null 2>&1; then
+if gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME" \
+    --project="$PROJECT_ID" >/dev/null 2>&1; then
 
-    # Create a subscription connected to the streaming topic.
+    # Retrieve the subscription's topic.
+    SUBSCRIPTION_TOPIC=$(
+        gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME" \
+            --project="$PROJECT_ID" \
+            --format="value(topic)"
+    )
+
+    # Verify the topic connection.
+    if [[ "$SUBSCRIPTION_TOPIC" != "$TOPIC_RESOURCE" ]]; then
+        echo "ERROR: Subscription is connected to another topic."
+        echo "Expected: $TOPIC_RESOURCE"
+        echo "Actual: $SUBSCRIPTION_TOPIC"
+        exit 1
+    fi
+
+    echo "Existing Pub/Sub subscription verified."
+
+else
+
+    # Create a pull subscription for the Dataflow pipeline.
     gcloud pubsub subscriptions create "$SUBSCRIPTION_NAME" \
         --topic="$TOPIC_NAME" \
         --project="$PROJECT_ID"
 
-    # Display a message after subscription creation.
     echo "Pub/Sub subscription created."
 
-else
-
-    # Retrieve the topic associated with the existing subscription.
-    SUBSCRIPTION_TOPIC=$(gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME" --project="$PROJECT_ID" --format="value(topic)")
-
-    # Verify that the subscription is connected to the expected topic.
-    if [[ "$SUBSCRIPTION_TOPIC" != "projects/$PROJECT_ID/topics/$TOPIC_NAME" ]]; then
-        echo "ERROR: Existing subscription is connected to a different topic."
-        exit 1
-    fi
-
-    # Display a message when the subscription is correctly connected.
-    echo "Existing Pub/Sub subscription is correctly configured."
 fi
 
 
 # ============================================================
-# 10. CREATE ARTIFACT REGISTRY REPOSITORY
+# 17. CONFIGURE CLOUD RUN IAM PERMISSIONS
 # ============================================================
 
-# Check whether the Docker repository already exists.
-if ! gcloud artifacts repositories describe "$REPOSITORY_NAME" --location="$REGION" --project="$PROJECT_ID" >/dev/null 2>&1; then
+# Allow the Cloud Run runtime account to publish messages
+# to the specific Pub/Sub topic.
+gcloud pubsub topics add-iam-policy-binding "$TOPIC_NAME" \
+    --project="$PROJECT_ID" \
+    --member="serviceAccount:$CLOUD_RUN_SA" \
+    --role="roles/pubsub.publisher" \
+    --quiet
 
-    # Create a Docker-format repository in Artifact Registry.
+echo "Cloud Run Pub/Sub publisher permission configured."
+
+
+# ============================================================
+# 18. CONFIGURE DATAFLOW WORKER IAM PERMISSIONS
+# ============================================================
+
+# Allow the worker to perform Dataflow worker operations.
+gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+    --member="serviceAccount:$DATAFLOW_SA" \
+    --role="roles/dataflow.worker" \
+    --quiet
+
+# Allow the worker to create BigQuery jobs.
+gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+    --member="serviceAccount:$DATAFLOW_SA" \
+    --role="roles/bigquery.jobUser" \
+    --quiet
+
+# Grant write access to the streaming staging table only.
+bq add-iam-policy-binding \
+    --project_id="$PROJECT_ID" \
+    --member="serviceAccount:$DATAFLOW_SA" \
+    --role="roles/bigquery.dataEditor" \
+    --table=true \
+    "$BQ_OUTPUT_TABLE"
+
+# Grant write access to the error table only.
+bq add-iam-policy-binding \
+    --project_id="$PROJECT_ID" \
+    --member="serviceAccount:$DATAFLOW_SA" \
+    --role="roles/bigquery.dataEditor" \
+    --table=true \
+    "$BQ_ERROR_TABLE"
+
+# Allow the worker to read/write Dataflow staging objects.
+gcloud storage buckets add-iam-policy-binding \
+    "gs://$BUCKET_NAME" \
+    --member="serviceAccount:$DATAFLOW_SA" \
+    --role="roles/storage.objectAdmin"
+
+# Allow the worker to consume Pub/Sub messages.
+gcloud pubsub subscriptions add-iam-policy-binding "$SUBSCRIPTION_NAME" \
+    --project="$PROJECT_ID" \
+    --member="serviceAccount:$DATAFLOW_SA" \
+    --role="roles/pubsub.subscriber" \
+    --quiet
+
+echo "Dataflow worker permissions configured."
+
+
+# ============================================================
+# 19. CONFIGURE DEPLOYMENT ACCOUNT SERVICE ACCOUNT ACCESS
+# ============================================================
+
+# Allow the active deployment account to attach Cloud Run SA.
+gcloud iam service-accounts add-iam-policy-binding "$CLOUD_RUN_SA" \
+    --project="$PROJECT_ID" \
+    --member="$ACTIVE_MEMBER" \
+    --role="roles/iam.serviceAccountUser" \
+    --quiet
+
+# Allow the active deployment account to attach Dataflow SA.
+gcloud iam service-accounts add-iam-policy-binding "$DATAFLOW_SA" \
+    --project="$PROJECT_ID" \
+    --member="$ACTIVE_MEMBER" \
+    --role="roles/iam.serviceAccountUser" \
+    --quiet
+
+echo "Deployment account service-account access configured."
+
+
+# ============================================================
+# 20. CONFIGURE GOOGLE-MANAGED SERVICE AGENT ACCESS
+# ============================================================
+
+# The Dataflow service agent needs to use the user-managed
+# worker service account.
+gcloud iam service-accounts add-iam-policy-binding "$DATAFLOW_SA" \
+    --project="$PROJECT_ID" \
+    --member="serviceAccount:$DATAFLOW_SERVICE_AGENT" \
+    --role="roles/iam.serviceAccountUser" \
+    --quiet
+
+# Allow the Dataflow service agent to create worker tokens.
+gcloud iam service-accounts add-iam-policy-binding "$DATAFLOW_SA" \
+    --project="$PROJECT_ID" \
+    --member="serviceAccount:$DATAFLOW_SERVICE_AGENT" \
+    --role="roles/iam.serviceAccountTokenCreator" \
+    --quiet
+
+# Allow the Compute Engine service agent to use the worker SA.
+gcloud iam service-accounts add-iam-policy-binding "$DATAFLOW_SA" \
+    --project="$PROJECT_ID" \
+    --member="serviceAccount:$COMPUTE_SERVICE_AGENT" \
+    --role="roles/iam.serviceAccountUser" \
+    --quiet
+
+# Allow the Compute Engine service agent to create worker tokens.
+gcloud iam service-accounts add-iam-policy-binding "$DATAFLOW_SA" \
+    --project="$PROJECT_ID" \
+    --member="serviceAccount:$COMPUTE_SERVICE_AGENT" \
+    --role="roles/iam.serviceAccountTokenCreator" \
+    --quiet
+
+echo "Google-managed service agent access configured."
+
+
+# ============================================================
+# 21. CREATE OR VERIFY ARTIFACT REGISTRY
+# ============================================================
+
+if gcloud artifacts repositories describe "$REPOSITORY_NAME" \
+    --location="$REGION" \
+    --project="$PROJECT_ID" >/dev/null 2>&1; then
+
+    echo "Artifact Registry repository already exists."
+
+else
+
+    # Create a Docker repository.
     gcloud artifacts repositories create "$REPOSITORY_NAME" \
         --repository-format=docker \
         --location="$REGION" \
-        --description="Repository for order ingestion API" \
+        --description="Repository for orders ingestion API" \
         --project="$PROJECT_ID"
 
-    # Display a message after repository creation.
     echo "Artifact Registry repository created."
 
-else
-
-    # Display a message when the repository already exists.
-    echo "Artifact Registry repository already exists."
 fi
 
 
 # ============================================================
-# 11. CONFIGURE DOCKER AUTHENTICATION
+# 22. CONFIGURE DOCKER AUTHENTICATION
 # ============================================================
 
-# Configure Docker to authenticate with the regional Artifact Registry.
+# Configure Docker to authenticate with Artifact Registry.
 gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
 
-# Construct the complete Docker image URI.
-IMAGE_URI="$REGION-docker.pkg.dev/$PROJECT_ID/$REPOSITORY_NAME/$IMAGE_NAME:latest"
+# Generate a unique image tag instead of reusing latest.
+IMAGE_TAG="$(date -u +%Y%m%d%H%M%S)"
 
-# Display the Docker image location.
+# Construct the complete Docker image URI.
+IMAGE_URI="$REGION-docker.pkg.dev/$PROJECT_ID/$REPOSITORY_NAME/$IMAGE_NAME:$IMAGE_TAG"
+
 echo "Docker image URI: $IMAGE_URI"
 
 
 # ============================================================
-# 12. BUILD CLOUD RUN DOCKER IMAGE
+# 23. BUILD CLOUD RUN DOCKER IMAGE
 # ============================================================
 
-# Build the Docker image using the Cloud Run Dockerfile.
-# The final dot means the project root is the Docker build context.
-docker build -f src/cloud_run_producer/Dockerfile -t "$IMAGE_URI" .
+# Build using the project root as the Docker build context.
+docker build \
+    -f "$DOCKERFILE" \
+    -t "$IMAGE_URI" \
+    .
 
-# Display a message after the image is built.
-echo "Docker image built successfully."
+echo "Cloud Run Docker image built successfully."
 
 
 # ============================================================
-# 13. PUSH IMAGE TO ARTIFACT REGISTRY
+# 24. PUSH IMAGE TO ARTIFACT REGISTRY
 # ============================================================
 
-# Upload the locally built Docker image to Artifact Registry.
+# Upload the image to Artifact Registry.
 docker push "$IMAGE_URI"
 
-# Display a message after the image upload.
-echo "Docker image pushed to Artifact Registry."
+echo "Docker image pushed successfully."
 
 
 # ============================================================
-# 14. DEPLOY CLOUD RUN INGESTION SERVICE
+# 25. DEPLOY CLOUD RUN
 # ============================================================
 
-# Deploy the FastAPI application as a managed Cloud Run service.
-gcloud run deploy "$SERVICE_NAME" \
-    --image="$IMAGE_URI" \
-    --region="$REGION" \
-    --project="$PROJECT_ID" \
-    --platform=managed \
-    --allow-unauthenticated \
-    --set-env-vars="GCP_PROJECT_ID=$PROJECT_ID,PUBSUB_TOPIC_ID=$TOPIC_NAME,ENABLE_PUBSUB=true" \
-    --max-instances=3
+# Prepare Cloud Run deployment arguments.
+CLOUD_RUN_DEPLOY_ARGS=(
+    "$SERVICE_NAME"
+    "--image=$IMAGE_URI"
+    "--region=$REGION"
+    "--project=$PROJECT_ID"
+    "--platform=managed"
+    "--service-account=$CLOUD_RUN_SA"
+    "--set-env-vars=GCP_PROJECT_ID=$PROJECT_ID,PUBSUB_TOPIC_ID=$TOPIC_NAME,ENABLE_PUBSUB=true"
+    "--max=$CLOUD_RUN_MAX_INSTANCES"
+    "--min=$CLOUD_RUN_MIN_INSTANCES"
+    "--memory=$CLOUD_RUN_MEMORY"
+    "--cpu=$CLOUD_RUN_CPU"
+)
 
-# Display a message after Cloud Run deployment.
-echo "Cloud Run deployment command completed."
+# Configure the authentication policy.
+if [[ "$ALLOW_UNAUTHENTICATED" == "true" ]]; then
+
+    # Allow anonymous requests.
+    CLOUD_RUN_DEPLOY_ARGS+=("--allow-unauthenticated")
+
+else
+
+    # Require authenticated requests.
+    CLOUD_RUN_DEPLOY_ARGS+=("--no-allow-unauthenticated")
+
+fi
+
+# Deploy the FastAPI application.
+gcloud run deploy "${CLOUD_RUN_DEPLOY_ARGS[@]}"
+
+echo "Cloud Run deployment completed."
 
 
 # ============================================================
-# 15. GET CLOUD RUN SERVICE URL
+# 26. RETRIEVE CLOUD RUN URL
 # ============================================================
 
-# Retrieve the URL of the deployed Cloud Run service.
-SERVICE_URL=$(gcloud run services describe "$SERVICE_NAME" --region="$REGION" --project="$PROJECT_ID" --format="value(status.url)")
+SERVICE_URL=$(
+    gcloud run services describe "$SERVICE_NAME" \
+        --region="$REGION" \
+        --project="$PROJECT_ID" \
+        --format="value(status.url)"
+)
 
-# Display the Cloud Run service URL.
+if [[ -z "$SERVICE_URL" ]]; then
+    echo "ERROR: Could not retrieve the Cloud Run URL."
+    exit 1
+fi
+
 echo "Cloud Run URL: $SERVICE_URL"
 
 
 # ============================================================
-# 16. START DATAFLOW STREAMING PIPELINE
+# 27. OPTIONAL DATAFLOW JOB SUBMISSION
 # ============================================================
 
-# Generate a unique Dataflow job name using the current date and time.
-JOB_NAME="orders-streaming-pipeline-$(date +%Y%m%d-%H%M%S)"
+echo
+echo "============================================================"
+echo "DATAFLOW STREAMING JOB CONFIRMATION"
+echo "============================================================"
 
-# Display the Dataflow job name.
-echo "Starting Dataflow streaming pipeline: $JOB_NAME"
+echo "A Dataflow streaming job can run continuously."
+echo "It can incur ongoing worker and resource charges."
+echo
+echo "The job will read from:"
+echo "$SUBSCRIPTION_RESOURCE"
+echo
+echo "Output table:"
+echo "$BQ_OUTPUT_TABLE"
+echo
+echo "Error table:"
+echo "$BQ_ERROR_TABLE"
+echo
+echo "Maximum workers: $DATAFLOW_MAX_WORKERS"
+echo "Worker machine:  $DATAFLOW_MACHINE_TYPE"
+echo "Worker disk:     $DATAFLOW_DISK_SIZE_GB GB"
+echo
+echo "Before starting, regenerate fresh streaming test data."
+echo "Old event timestamps may be outside the allowed lateness."
+echo
+echo "Type START_DATAFLOW to submit the streaming job."
+echo "Any other input will skip Dataflow submission."
 
-# Launch the Apache Beam pipeline using the DataflowRunner.
-# The pipeline reads from Pub/Sub and writes to the BigQuery tables.
-python src/dataflow_pipeline/pipeline.py \
-    --mode cloud \
-    --input_subscription="projects/$PROJECT_ID/subscriptions/$SUBSCRIPTION_NAME" \
-    --output_table="$BQ_OUTPUT_TABLE" \
-    --error_table="$BQ_ERROR_TABLE" \
-    --runner=DataflowRunner \
-    --project="$PROJECT_ID" \
-    --region="$REGION" \
-    --job_name="$JOB_NAME" \
-    --temp_location="gs://$BUCKET_NAME/dataflow/temp" \
-    --staging_location="gs://$BUCKET_NAME/dataflow/staging" \
-    --requirements_file="requirements.txt"
+read -r -p "Confirmation: " DATAFLOW_CONFIRMATION
 
-# This message appears if the Python pipeline command returns successfully.
-# A streaming Dataflow job may continue running after submission.
-echo "Dataflow pipeline launch command returned."
+if [[ "$DATAFLOW_CONFIRMATION" == "START_DATAFLOW" ]]; then
+
+    # Generate a short, unique Dataflow job name.
+    JOB_NAME="orders-stream-$(date -u +%Y%m%d-%H%M%S)"
+
+    echo
+    echo "Submitting Dataflow job: $JOB_NAME"
+
+    # Submit the Apache Beam streaming pipeline.
+    "$DATAFLOW_PYTHON" "$DATAFLOW_PIPELINE" \
+        --mode cloud \
+        --input_subscription="$SUBSCRIPTION_RESOURCE" \
+        --output_table="$BQ_OUTPUT_TABLE" \
+        --error_table="$BQ_ERROR_TABLE" \
+        --runner=DataflowRunner \
+        --project="$PROJECT_ID" \
+        --region="$REGION" \
+        --job_name="$JOB_NAME" \
+        --service_account_email="$DATAFLOW_SA" \
+        --max_num_workers="$DATAFLOW_MAX_WORKERS" \
+        --machine_type="$DATAFLOW_MACHINE_TYPE" \
+        --disk_size_gb="$DATAFLOW_DISK_SIZE_GB" \
+        --requirements_file="$DATAFLOW_REQUIREMENTS" \
+        --temp_location="gs://$BUCKET_NAME/dataflow/temp" \
+        --staging_location="gs://$BUCKET_NAME/dataflow/staging"
+
+    echo "Dataflow submission command returned successfully."
+
+else
+
+    echo "Dataflow submission skipped."
+    JOB_NAME="NOT_SUBMITTED"
+
+fi
 
 
 # ============================================================
-# 17. DISPLAY DEPLOYMENT INFORMATION
+# 28. DISPLAY DEPLOYMENT SUMMARY
 # ============================================================
 
-# Print a separator for easier reading.
-echo "================================================"
-
-# Display the deployment information.
+echo
+echo "============================================================"
 echo "STREAMING DEPLOYMENT SCRIPT FINISHED"
+echo "============================================================"
 
-# Print the Cloud Run service URL.
-echo "Cloud Run URL: $SERVICE_URL"
+echo "Project:                   $PROJECT_ID"
+echo "Region:                    $REGION"
+echo "Cloud Run service:         $SERVICE_NAME"
+echo "Cloud Run URL:             $SERVICE_URL"
+echo "Cloud Run service account: $CLOUD_RUN_SA"
+echo "Pub/Sub schema:            $SCHEMA_NAME"
+echo "Pub/Sub topic:             $TOPIC_NAME"
+echo "Pub/Sub subscription:      $SUBSCRIPTION_NAME"
+echo "Dataflow service account:  $DATAFLOW_SA"
+echo "Dataflow job:              $JOB_NAME"
+echo "Docker image:              $IMAGE_URI"
 
-# Print the Pub/Sub schema name.
-echo "Pub/Sub Schema: $SCHEMA_NAME"
+echo "============================================================"
 
-# Print the Pub/Sub topic name.
-echo "Pub/Sub Topic: $TOPIC_NAME"
+echo "IMPORTANT:"
+echo "Cloud Run authentication setting: $ALLOW_UNAUTHENTICATED"
+echo "Dataflow job: $JOB_NAME"
 
-# Print the Pub/Sub subscription name.
-echo "Pub/Sub Subscription: $SUBSCRIPTION_NAME"
+if [[ "$JOB_NAME" != "NOT_SUBMITTED" ]]; then
+    echo "The Dataflow streaming job may continue running."
+    echo "Monitor it and stop it when testing is complete."
+fi
 
-# Print the Dataflow job name.
-echo "Dataflow Job: $JOB_NAME"
-
-# Print the final separator.
-echo "================================================"
+echo "============================================================"

@@ -4,64 +4,31 @@
 # FILE: src/dataflow_pipeline/pipeline.py
 #
 # PURPOSE:
-# Implement the streaming ETL pipeline using Apache Beam.
+# Implement a streaming ETL pipeline using Apache Beam.
 #
 # EXECUTION MODES:
 #
 # 1. LOCAL MODE:
-#    Reads JSONL records from the local filesystem.
-#    Processes records using Apache Beam DirectRunner.
-#    Writes valid records and errors to local JSONL files.
+#    - Reads JSONL records from a local file.
+#    - Uses DirectRunner / PrismRunner.
+#    - Validates and transforms records.
+#    - Deduplicates order IDs globally across the bounded file.
+#    - Writes valid and invalid records to local JSONL files.
 #
 # 2. CLOUD MODE:
-#    Reads messages from a Google Cloud Pub/Sub subscription.
-#    Processes messages using Apache Beam DataflowRunner.
-#    Writes valid records to a BigQuery staging table.
-#    Writes invalid records to a BigQuery error table.
-#
-# STREAMING ARCHITECTURE:
-#
-# Local JSONL producer / Cloud Run API
-#              |
-#              v
-#     Pub/Sub Schema Registry
-#              |
-#              v
-#        Pub/Sub Topic
-#              |
-#              v
-#        Subscription
-#              |
-#              v
-#       Apache Beam / Dataflow
-#              |
-#       Parse and Validate
-#              |
-#       Transform and Window
-#              |
-#         Deduplicate
-#              |
-#       +------+------+
-#       |             |
-#       v             v
-#    Valid          Invalid
-#       |             |
-#       v             v
-#   BigQuery       BigQuery
-#   Staging        Error Table
-#       |
-#       v
-#   BigQuery SQL
-#       |
-#       v
-# processed.orders
+#    - Reads messages from a Pub/Sub subscription.
+#    - Uses DataflowRunner.
+#    - Validates and transforms records.
+#    - Applies event-time windowing and window-level deduplication.
+#    - Writes valid and invalid records to BigQuery staging tables.
 #
 # IMPORTANT:
-# Pub/Sub Schema Registry validates message structure before
-# publishing. This pipeline performs business validation.
-#
-# BigLake and Cloud DLP are separate platform components.
-# They are not directly implemented in this Beam pipeline.
+# - Pub/Sub schema validation checks message structure.
+# - This pipeline performs business validation.
+# - Cloud window-level deduplication does not guarantee global uniqueness.
+# - BigQuery SQL must perform final global deduplication.
+# - BigQuery streaming inserts are not an exactly-once guarantee.
+# - BigLake and Cloud DLP are separate platform components.
 # ============================================================
 
 
@@ -69,34 +36,34 @@
 # 1. IMPORT REQUIRED LIBRARIES
 # ============================================================
 
-# Import argparse to read command-line arguments.
+# Read command-line arguments.
 import argparse
 
-# Import json to parse incoming JSON messages.
+# Convert JSON messages into Python objects and back.
 import json
 
-# Import logging to record pipeline activity and errors.
+# Record pipeline activity and errors.
 import logging
 
-# Import re to validate email addresses using a basic pattern.
+# Validate email addresses.
 import re
 
-# Import uuid to generate unique error identifiers.
+# Generate unique identifiers for error records.
 import uuid
 
-# Import datetime utilities for UTC timestamps.
+# Work with UTC timestamps.
 from datetime import datetime, timezone
 
-# Import Decimal for safer monetary calculations.
+# Perform accurate monetary calculations.
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-# Import Path to manage local file and folder paths.
+# Manage local file and folder paths.
 from pathlib import Path
 
-# Import Apache Beam for distributed data processing.
+# Apache Beam data processing framework.
 import apache_beam as beam
 
-# Import Beam pipeline configuration classes.
+# Apache Beam pipeline configuration.
 from apache_beam.options.pipeline_options import (
     PipelineOptions,
     SetupOptions,
@@ -104,53 +71,66 @@ from apache_beam.options.pipeline_options import (
     GoogleCloudOptions,
 )
 
-# Import Beam trigger functionality for event-time windowing.
+# Apache Beam event-time triggers.
 from apache_beam.transforms import trigger
 
 
 # ============================================================
-# 2. CONFIGURE LOGGING AND PIPELINE CONSTANTS
+# 2. LOGGING AND PIPELINE CONFIGURATION
 # ============================================================
 
-# Configure logging for local and cloud execution.
+# Configure logging.
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s [orders-streaming] %(message)s",
+    format=(
+        "%(asctime)s %(levelname)s "
+        "[orders-streaming] %(message)s"
+    ),
 )
 
-# Create a dedicated pipeline logger.
+# Create a dedicated logger.
 logger = logging.getLogger("orders-streaming")
 
-# Define the output tag for successfully processed records.
+# Output tag for valid records.
 VALID_TAG = "valid"
 
-# Define the output tag for failed records.
+# Output tag for invalid records.
 ERROR_TAG = "error"
 
-# Flag events that are more than five minutes older than ingestion time.
+# Flag an event as late if it is older than five minutes
+# compared with its processing/ingestion timestamp.
 LATE_THRESHOLD_SECONDS = 300
 
-# Group events into fixed 60-second event-time windows.
+# Cloud event-time window size: 60 seconds.
 WINDOW_SIZE_SECONDS = 60
 
-# Allow late events for up to one hour after their window closes.
+# Cloud allowed lateness: one hour.
 ALLOWED_LATENESS_SECONDS = 3600
 
-# Define the maximum length retained for a failed raw message.
+# Maximum raw payload size retained in an error record.
 MAX_ERROR_PAYLOAD_LENGTH = 1000
 
-# Define a simple email validation pattern.
+# Basic email validation pattern.
 EMAIL_PATTERN = re.compile(
     r"^[^@\s]+@[^@\s]+\.[^@\s]+$"
 )
 
+# Supported source-format values.
+SUPPORTED_SOURCE_FORMATS = {
+    "json",
+    "avro",
+    "parquet",
+}
+
 
 # ============================================================
-# 3. DEFINE THE BIGQUERY VALID-RECORD SCHEMA
+# 3. BIGQUERY VALID-RECORD SCHEMA
 # ============================================================
 
-# These fields must match the transformed output records.
-# The BigQuery staging table must have this compatible schema.
+# This schema must match:
+# - The output produced by ParseValidateTransformFn.
+# - raw.orders_stream_staging in BigQuery.
+# - The destination schema used by the SQL transformations.
 
 VALID_BQ_SCHEMA = (
     "order_id:STRING,"
@@ -170,11 +150,10 @@ VALID_BQ_SCHEMA = (
 
 
 # ============================================================
-# 4. DEFINE THE BIGQUERY ERROR-RECORD SCHEMA
+# 4. BIGQUERY ERROR-RECORD SCHEMA
 # ============================================================
 
-# These fields describe records rejected during parsing
-# or business validation.
+# This schema must match raw.error_records.
 
 ERROR_BQ_SCHEMA = (
     "error_id:STRING,"
@@ -190,12 +169,21 @@ ERROR_BQ_SCHEMA = (
 # ============================================================
 
 def get_utc_timestamp():
-    # Return the current UTC timestamp without microseconds.
-    return datetime.now(timezone.utc).replace(microsecond=0)
+    """
+    Return the current UTC timestamp.
+
+    Microseconds are retained to improve ingestion-time
+    ordering when multiple records arrive close together.
+    """
+
+    return datetime.now(timezone.utc)
 
 
 def format_utc_timestamp(timestamp):
-    # Convert a timezone-aware datetime into ISO 8601 UTC format.
+    """
+    Convert a timezone-aware datetime into ISO 8601 UTC format.
+    """
+
     return (
         timestamp.astimezone(timezone.utc)
         .isoformat()
@@ -204,90 +192,125 @@ def format_utc_timestamp(timestamp):
 
 
 def parse_event_timestamp(raw_timestamp):
-    # Convert the input timestamp into a string.
+    """
+    Parse an incoming ISO 8601 event timestamp.
+
+    If the input does not contain a timezone,
+    UTC is assumed.
+    """
+
+    # Convert the supplied timestamp into text.
     timestamp_text = str(raw_timestamp).strip()
 
-    # Convert the UTC Z suffix into an ISO-compatible timezone offset.
+    # Convert the Z suffix into an ISO-compatible UTC offset.
     if timestamp_text.endswith("Z"):
-        timestamp_text = timestamp_text[:-1] + "+00:00"
+        timestamp_text = (
+            timestamp_text[:-1] + "+00:00"
+        )
 
-    # Parse the ISO 8601 timestamp.
-    parsed_timestamp = datetime.fromisoformat(timestamp_text)
+    # Parse the timestamp.
+    parsed_timestamp = datetime.fromisoformat(
+        timestamp_text
+    )
 
-    # Assume UTC if the source did not specify a timezone.
+    # Assume UTC if the timestamp has no timezone.
     if parsed_timestamp.tzinfo is None:
         parsed_timestamp = parsed_timestamp.replace(
             tzinfo=timezone.utc
         )
 
-    # Normalize the timestamp to UTC.
+    # Return the normalized UTC timestamp.
     return parsed_timestamp.astimezone(timezone.utc)
 
 
 def validate_quantity(value):
-    # Reject Boolean values because Python treats them as integers.
-    if isinstance(value, bool):
-        raise ValueError("Quantity must be a positive whole number")
+    """
+    Validate quantity.
 
-    # Convert the supplied value into Decimal.
+    Quantity must be a positive whole number.
+    """
+
+    # Boolean values must not be accepted as integers.
+    if isinstance(value, bool):
+        raise ValueError(
+            "Quantity must be a positive whole number"
+        )
+
+    # Convert the value into Decimal.
     quantity_decimal = Decimal(str(value))
 
     # Reject NaN and infinite values.
     if not quantity_decimal.is_finite():
-        raise ValueError("Quantity must be a finite number")
+        raise ValueError(
+            "Quantity must be a finite number"
+        )
 
-    # Reject values containing fractional quantities.
+    # Reject fractional quantities.
     if quantity_decimal != quantity_decimal.to_integral_value():
-        raise ValueError("Quantity must be a whole number")
+        raise ValueError(
+            "Quantity must be a whole number"
+        )
 
-    # Convert the validated value into an integer.
+    # Convert the validated quantity to integer.
     quantity = int(quantity_decimal)
 
-    # Reject zero and negative quantities.
+    # Reject zero and negative values.
     if quantity <= 0:
-        raise ValueError("Quantity must be greater than zero")
+        raise ValueError(
+            "Quantity must be greater than zero"
+        )
 
-    # Return the validated quantity.
     return quantity
 
 
 def validate_unit_price(value):
-    # Reject Boolean values as monetary amounts.
-    if isinstance(value, bool):
-        raise ValueError("Unit price must be a positive number")
+    """
+    Validate unit price.
 
-    # Convert the supplied value into Decimal.
+    Unit price must be a finite positive number.
+    """
+
+    # Boolean values are not valid monetary amounts.
+    if isinstance(value, bool):
+        raise ValueError(
+            "Unit price must be a positive number"
+        )
+
+    # Convert the value into Decimal.
     price_decimal = Decimal(str(value))
 
-    # Reject NaN and infinite monetary values.
+    # Reject NaN and infinite values.
     if not price_decimal.is_finite():
-        raise ValueError("Unit price must be a finite number")
+        raise ValueError(
+            "Unit price must be a finite number"
+        )
 
     # Reject zero and negative prices.
     if price_decimal <= 0:
-        raise ValueError("Unit price must be greater than zero")
+        raise ValueError(
+            "Unit price must be greater than zero"
+        )
 
-    # Return the validated Decimal amount.
     return price_decimal
 
 
 # ============================================================
-# 6. DEFINE THE RECORD PARSING AND VALIDATION FUNCTION
+# 6. RECORD PARSING, VALIDATION, AND TRANSFORMATION
 # ============================================================
 
 class ParseValidateTransformFn(beam.DoFn):
     """
-    Parses, validates, and transforms incoming order messages.
+    Parse, validate, and transform incoming order messages.
 
-    Valid records are emitted through the valid output tag.
+    Successful records are emitted through VALID_TAG.
 
-    Invalid records are emitted through the error output tag.
+    Failed records are emitted through ERROR_TAG.
     """
 
     def process(self, element):
 
-        # Convert Pub/Sub bytes into UTF-8 text.
-        # Local ReadFromText records are already strings.
+        # Pub/Sub messages are bytes.
+        # Local JSONL records are strings.
         if isinstance(element, bytes):
             raw_payload = element.decode(
                 "utf-8",
@@ -296,22 +319,22 @@ class ParseValidateTransformFn(beam.DoFn):
         else:
             raw_payload = str(element)
 
-        # Remove unnecessary spaces around the message.
+        # Remove unnecessary surrounding spaces.
         raw_payload = raw_payload.strip()
 
-        # Capture the current UTC processing time.
+        # Capture the processing timestamp.
         ingested_at = get_utc_timestamp()
 
         try:
 
             # ------------------------------------------
-            # 6A. PARSE THE JSON MESSAGE
+            # 6A. PARSE JSON
             # ------------------------------------------
 
             # Convert JSON text into a Python object.
             record = json.loads(raw_payload)
 
-            # Require the message to be a JSON object.
+            # Require a JSON object.
             if not isinstance(record, dict):
                 raise ValueError(
                     "Payload must be a JSON object"
@@ -321,7 +344,8 @@ class ParseValidateTransformFn(beam.DoFn):
             # 6B. VALIDATE REQUIRED FIELDS
             # ------------------------------------------
 
-            # Define the fields required by the pipeline.
+            # These fields are required by the pipeline
+            # and the Pub/Sub message schema.
             required_fields = [
                 "orderId",
                 "custEmail",
@@ -330,87 +354,118 @@ class ParseValidateTransformFn(beam.DoFn):
                 "quantity",
                 "unitPrice",
                 "orderTs",
+                "sourceFormat",
             ]
 
-            # Identify missing, null, or empty required fields.
+            # Find missing, null, or empty required values.
             missing_fields = [
                 field
                 for field in required_fields
-                if field not in record
-                or record[field] is None
-                or (
-                    isinstance(record[field], str)
-                    and not record[field].strip()
+                if (
+                    field not in record
+                    or record[field] is None
+                    or (
+                        isinstance(record[field], str)
+                        and not record[field].strip()
+                    )
                 )
             ]
 
-            # Reject the record if any required fields are missing.
+            # Reject records with missing required fields.
             if missing_fields:
                 raise ValueError(
                     f"Missing required fields: {missing_fields}"
                 )
 
             # ------------------------------------------
-            # 6C. VALIDATE ORDER IDENTIFIER
+            # 6C. VALIDATE ORDER ID
             # ------------------------------------------
 
-            # Convert the order ID into a trimmed string.
-            order_id = str(record["orderId"]).strip()
+            # Normalize the order ID.
+            order_id = str(
+                record["orderId"]
+            ).strip()
 
-            # Reject an empty order ID.
             if not order_id:
-                raise ValueError("Order ID cannot be empty")
+                raise ValueError(
+                    "Order ID cannot be empty"
+                )
 
             # ------------------------------------------
             # 6D. VALIDATE CUSTOMER EMAIL
             # ------------------------------------------
 
             # Normalize the email address.
-            email = str(record["custEmail"]).strip().lower()
+            email = str(
+                record["custEmail"]
+            ).strip().lower()
 
-            # Validate the basic email format.
+            # Validate the email format.
             if not EMAIL_PATTERN.fullmatch(email):
-                raise ValueError("Invalid customer email format")
+                raise ValueError(
+                    "Invalid customer email format"
+                )
 
             # ------------------------------------------
             # 6E. VALIDATE REGION
             # ------------------------------------------
 
-            # Normalize the sales region.
-            region = str(record["region"]).strip().upper()
+            # Normalize the region.
+            region = str(
+                record["region"]
+            ).strip().upper()
 
-            # Reject an empty region.
             if not region:
-                raise ValueError("Region cannot be empty")
+                raise ValueError(
+                    "Region cannot be empty"
+                )
 
             # ------------------------------------------
             # 6F. VALIDATE PRODUCT NAME
             # ------------------------------------------
 
             # Normalize the product name.
-            product_name = str(record["productName"]).strip()
+            product_name = str(
+                record["productName"]
+            ).strip()
 
-            # Reject an empty product name.
             if not product_name:
-                raise ValueError("Product name cannot be empty")
+                raise ValueError(
+                    "Product name cannot be empty"
+                )
 
             # ------------------------------------------
-            # 6G. VALIDATE QUANTITY
+            # 6G. VALIDATE SOURCE FORMAT
             # ------------------------------------------
 
-            # Validate and convert quantity into an integer.
-            quantity = validate_quantity(record["quantity"])
+            # Normalize the source format.
+            source_format = str(
+                record["sourceFormat"]
+            ).strip().lower()
+
+            # Reject unsupported source formats.
+            if source_format not in SUPPORTED_SOURCE_FORMATS:
+                raise ValueError(
+                    f"Unsupported source format: {source_format}"
+                )
 
             # ------------------------------------------
-            # 6H. VALIDATE UNIT PRICE
+            # 6H. VALIDATE QUANTITY
             # ------------------------------------------
 
-            # Validate the unit price using Decimal.
+            quantity = validate_quantity(
+                record["quantity"]
+            )
+
+            # ------------------------------------------
+            # 6I. VALIDATE UNIT PRICE
+            # ------------------------------------------
+
             unit_price_decimal = validate_unit_price(
                 record["unitPrice"]
             )
 
-            # Calculate the total amount.
+            # Calculate total amount using Decimal.
             total_amount_decimal = (
                 unit_price_decimal * quantity
             ).quantize(
@@ -418,30 +473,36 @@ class ParseValidateTransformFn(beam.DoFn):
                 rounding=ROUND_HALF_UP,
             )
 
-            # Convert monetary values to BigQuery FLOAT-compatible values.
-            unit_price = float(unit_price_decimal)
+            # Convert monetary values into BigQuery FLOAT values.
+            unit_price = float(
+                unit_price_decimal
+            )
 
-            # Convert the calculated total amount to float.
-            total_amount = float(total_amount_decimal)
+            total_amount = float(
+                total_amount_decimal
+            )
 
             # ------------------------------------------
-            # 6I. VALIDATE EVENT TIMESTAMP
+            # 6J. VALIDATE EVENT TIMESTAMP
             # ------------------------------------------
 
-            # Parse and normalize the event timestamp to UTC.
+            # Parse and normalize the event timestamp.
             event_timestamp = parse_event_timestamp(
                 record["orderTs"]
             )
 
-            # Calculate the difference between processing time and event time.
+            # Calculate event age in seconds.
             lag_seconds = (
                 ingested_at - event_timestamp
             ).total_seconds()
 
-            # Mark records that are older than the configured threshold.
-            is_late = lag_seconds > LATE_THRESHOLD_SECONDS
+            # Flag events older than five minutes.
+            is_late = (
+                lag_seconds > LATE_THRESHOLD_SECONDS
+            )
 
-            # Log late-arriving events for monitoring.
+            # Log only the order ID and lag.
+            # Do not log the raw payload because it may contain PII.
             if is_late:
                 logger.warning(
                     "Late event detected: order_id=%s lag_seconds=%.1f",
@@ -450,17 +511,17 @@ class ParseValidateTransformFn(beam.DoFn):
                 )
 
             # ------------------------------------------
-            # 6J. APPLY BUSINESS TRANSFORMATION
+            # 6K. APPLY BUSINESS TRANSFORMATIONS
             # ------------------------------------------
 
-            # Classify orders based on their total value.
+            # Classify orders based on total amount.
             order_tier = (
                 "HIGH"
                 if total_amount >= 100.0
                 else "STANDARD"
             )
 
-            # Create a standardized output record.
+            # Create the standardized output record.
             clean_row = {
                 "order_id": order_id,
                 "customer_email": email,
@@ -484,13 +545,13 @@ class ParseValidateTransformFn(beam.DoFn):
             }
 
             # Assign the original event timestamp to the Beam record.
-            # This timestamp controls event-time window assignment.
+            # Beam uses this timestamp for event-time window assignment.
             timestamped_record = beam.window.TimestampedValue(
                 clean_row,
                 event_timestamp.timestamp(),
             )
 
-            # Emit the transformed record through the valid output tag.
+            # Emit the valid record.
             yield beam.pvalue.TaggedOutput(
                 VALID_TAG,
                 timestamped_record,
@@ -504,11 +565,10 @@ class ParseValidateTransformFn(beam.DoFn):
             OverflowError,
         ) as exc:
 
-            # Log the reason the message failed processing.
+            # Log the rejection reason without exposing raw customer data.
             logger.error(
-                "Message rejected: reason=%s payload=%s",
+                "Message rejected: reason=%s",
                 str(exc),
-                raw_payload[:200],
             )
 
             # Create a structured error record.
@@ -524,7 +584,7 @@ class ParseValidateTransformFn(beam.DoFn):
                 ),
             }
 
-            # Send the failed message to the error output tag.
+            # Emit the failed record through ERROR_TAG.
             yield beam.pvalue.TaggedOutput(
                 ERROR_TAG,
                 error_row,
@@ -532,58 +592,63 @@ class ParseValidateTransformFn(beam.DoFn):
 
         except Exception:
 
-            # Log unexpected errors with the complete traceback.
+            # Log unexpected errors with traceback.
+            # Avoid including the raw customer payload.
             logger.exception(
-                "Unexpected processing failure: payload=%s",
-                raw_payload[:200],
+                "Unexpected processing failure"
             )
 
-            # Re-raise unexpected errors so the pipeline can report failure.
+            # Re-raise unexpected errors.
             raise
 
 
 # ============================================================
-# 7. DEFINE THE WINDOWED DEDUPLICATION FUNCTION
+# 7. WINDOWED DEDUPLICATION FUNCTION
 # ============================================================
 
 def deduplicate_windowed_group(keyed_records):
     """
-    Deduplicates records having the same order ID
-    within an individual event-time window.
+    Deduplicate records with the same order ID
+    inside one Beam window/pane grouping.
 
     The record with the latest ingestion timestamp is retained.
 
     IMPORTANT:
-    This does not guarantee global uniqueness across windows.
-    A downstream BigQuery SQL deduplication step is also required.
+    Cloud mode uses event-time windows.
+    This function does not guarantee global uniqueness
+    across different windows or repeated panes.
     """
 
-    # Separate the order ID from its grouped records.
+    # Separate order ID and grouped records.
     order_id, records = keyed_records
 
-    # Convert the grouped records into a list.
+    # Convert the iterable into a list.
     records_list = list(records)
 
-    # Sort records by ingestion timestamp, newest first.
+    # Return nothing if the group is unexpectedly empty.
+    if not records_list:
+        return None
+
+    # Sort by ingestion timestamp, newest first.
     records_list.sort(
         key=lambda row: row["ingested_at"],
         reverse=True,
     )
 
-    # Log duplicate records when more than one record exists.
+    # Log duplicate records within this grouping.
     if len(records_list) > 1:
         logger.info(
-            "Duplicates found in window: order_id=%s count=%s",
+            "Duplicates found in grouping: order_id=%s count=%s",
             order_id,
             len(records_list),
         )
 
-    # Return the most recently ingested record.
+    # Return only the newest record in this grouping.
     return records_list[0]
 
 
 # ============================================================
-# 8. DEFINE LOCAL OUTPUT WRITING
+# 8. WRITE LOCAL OUTPUT FILES
 # ============================================================
 
 def write_local_outputs(
@@ -591,16 +656,32 @@ def write_local_outputs(
     error_records,
     output_directory,
 ):
-    # Convert valid dictionaries into JSON strings.
-    valid_json = (
+    """
+    Write valid and invalid records to local JSONL files.
+    """
+
+    # Remove an empty grouping result, if present.
+    valid_records = (
         deduplicated_records
-        | "FormatLocalValidJSON"
-        >> beam.Map(
-            lambda row: json.dumps(row, sort_keys=True)
+        | "RemoveEmptyLocalGroups"
+        >> beam.Filter(
+            lambda row: row is not None
         )
     )
 
-    # Write the valid records to the local JSONL output.
+    # Convert valid dictionaries to JSON strings.
+    valid_json = (
+        valid_records
+        | "FormatLocalValidJSON"
+        >> beam.Map(
+            lambda row: json.dumps(
+                row,
+                sort_keys=True,
+            )
+        )
+    )
+
+    # Write valid records.
     (
         valid_json
         | "WriteLocalValidRecords"
@@ -611,16 +692,19 @@ def write_local_outputs(
         )
     )
 
-    # Convert error dictionaries into JSON strings.
+    # Convert error dictionaries to JSON strings.
     error_json = (
         error_records
         | "FormatLocalErrorJSON"
         >> beam.Map(
-            lambda row: json.dumps(row, sort_keys=True)
+            lambda row: json.dumps(
+                row,
+                sort_keys=True,
+            )
         )
     )
 
-    # Write failed records to a separate local JSONL output.
+    # Write error records separately.
     (
         error_json
         | "WriteLocalErrorRecords"
@@ -633,7 +717,7 @@ def write_local_outputs(
 
 
 # ============================================================
-# 9. DEFINE BIGQUERY OUTPUT WRITING
+# 9. WRITE OUTPUT RECORDS TO BIGQUERY
 # ============================================================
 
 def write_bigquery_outputs(
@@ -642,16 +726,37 @@ def write_bigquery_outputs(
     valid_table,
     error_table,
 ):
+    """
+    Append valid and invalid records to BigQuery staging tables.
+
+    CREATE_NEVER means the destination tables must already exist.
+    """
+
+    # Remove empty grouping results.
+    valid_records = (
+        deduplicated_records
+        | "RemoveEmptyCloudGroups"
+        >> beam.Filter(
+            lambda row: row is not None
+        )
+    )
+
     # Write valid records to the BigQuery staging table.
     (
-        deduplicated_records
+        valid_records
         | "WriteValidRecordsToBigQuery"
         >> beam.io.WriteToBigQuery(
             table=valid_table,
             schema=VALID_BQ_SCHEMA,
-            method=beam.io.WriteToBigQuery.Method.STREAMING_INSERTS,
-            write_disposition=beam.io.BigQueryDisposition.WRITE_APPEND,
-            create_disposition=beam.io.BigQueryDisposition.CREATE_NEVER,
+            method=(
+                beam.io.WriteToBigQuery.Method.STREAMING_INSERTS
+            ),
+            write_disposition=(
+                beam.io.BigQueryDisposition.WRITE_APPEND
+            ),
+            create_disposition=(
+                beam.io.BigQueryDisposition.CREATE_NEVER
+            ),
         )
     )
 
@@ -662,22 +767,33 @@ def write_bigquery_outputs(
         >> beam.io.WriteToBigQuery(
             table=error_table,
             schema=ERROR_BQ_SCHEMA,
-            method=beam.io.WriteToBigQuery.Method.STREAMING_INSERTS,
-            write_disposition=beam.io.BigQueryDisposition.WRITE_APPEND,
-            create_disposition=beam.io.BigQueryDisposition.CREATE_NEVER,
+            method=(
+                beam.io.WriteToBigQuery.Method.STREAMING_INSERTS
+            ),
+            write_disposition=(
+                beam.io.BigQueryDisposition.WRITE_APPEND
+            ),
+            create_disposition=(
+                beam.io.BigQueryDisposition.CREATE_NEVER
+            ),
         )
     )
 
 
 # ============================================================
-# 10. DEFINE THE MAIN PIPELINE EXECUTION FUNCTION
+# 10. MAIN PIPELINE EXECUTION FUNCTION
 # ============================================================
 
 def run():
 
-    # Create a command-line argument parser.
+    # ------------------------------------------
+    # 10A. DEFINE COMMAND-LINE ARGUMENTS
+    # ------------------------------------------
+
     parser = argparse.ArgumentParser(
-        description="GCP Orders Streaming ETL using Apache Beam"
+        description=(
+            "GCP Orders Streaming ETL using Apache Beam"
+        )
     )
 
     # Select local or cloud execution.
@@ -685,38 +801,41 @@ def run():
         "--mode",
         choices=["local", "cloud"],
         default="local",
-        help="Select local DirectRunner or cloud DataflowRunner mode.",
+        help=(
+            "Select local DirectRunner or "
+            "cloud DataflowRunner mode."
+        ),
     )
 
-    # Define the local input file.
+    # Local input JSONL file.
     parser.add_argument(
         "--input_file",
         default="data/stream_events.jsonl",
         help="Local JSONL input file path.",
     )
 
-    # Define the local output directory.
+    # Local output directory.
     parser.add_argument(
         "--output_dir",
         default="output",
-        help="Local directory for valid and error JSONL outputs.",
+        help="Local output directory.",
     )
 
-    # Define the Pub/Sub subscription used by cloud mode.
+    # Pub/Sub subscription for cloud execution.
     parser.add_argument(
         "--input_subscription",
         default="",
         help="Full Pub/Sub subscription resource path.",
     )
 
-    # Define the BigQuery valid-record destination table.
+    # BigQuery valid staging table.
     parser.add_argument(
         "--output_table",
         default="",
         help="BigQuery valid-record staging table.",
     )
 
-    # Define the BigQuery error-record destination table.
+    # BigQuery error table.
     parser.add_argument(
         "--error_table",
         default="",
@@ -724,97 +843,107 @@ def run():
     )
 
     # Parse application-specific arguments.
-    # Remaining arguments are passed to Apache Beam.
+    # Remaining arguments are passed to Beam.
     known_args, beam_args = parser.parse_known_args()
 
-    # Create Apache Beam pipeline options.
+    # Create Beam pipeline options.
     options = PipelineOptions(beam_args)
 
-    # Enable access to functions defined in this Python session.
-    # This helps serialize the pipeline code for remote workers.
-    options.view_as(SetupOptions).save_main_session = True
+    # Allow Beam to serialize the main Python session.
+    options.view_as(
+        SetupOptions
+    ).save_main_session = True
 
     # ------------------------------------------
-    # 10A. VALIDATE CLOUD EXECUTION CONFIGURATION
+    # 10B. VALIDATE CLOUD CONFIGURATION
     # ------------------------------------------
 
     if known_args.mode == "cloud":
 
         # Enable streaming execution.
-        options.view_as(StandardOptions).streaming = True
+        options.view_as(
+            StandardOptions
+        ).streaming = True
 
-        # Read Google Cloud configuration.
+        # Read Google Cloud options.
         google_cloud_options = options.view_as(
             GoogleCloudOptions
         )
 
-        # Require the DataflowRunner for cloud execution.
-        runner = options.view_as(StandardOptions).runner
+        # Read the selected runner.
+        runner = options.view_as(
+            StandardOptions
+        ).runner
 
+        # Require DataflowRunner.
         if runner != "DataflowRunner":
             parser.error(
                 "Cloud mode requires --runner=DataflowRunner"
             )
 
-        # Require a GCP project ID.
+        # Require project ID.
         if not google_cloud_options.project:
             parser.error(
                 "Cloud mode requires --project"
             )
 
-        # Require a Dataflow region.
+        # Require region.
         if not google_cloud_options.region:
             parser.error(
                 "Cloud mode requires --region"
             )
 
-        # Require a Cloud Storage staging location.
+        # Require GCS staging location.
         if not google_cloud_options.staging_location:
             parser.error(
                 "Cloud mode requires --staging_location"
             )
 
-        # Require a Cloud Storage temporary location.
+        # Require GCS temporary location.
         if not google_cloud_options.temp_location:
             parser.error(
                 "Cloud mode requires --temp_location"
             )
 
-        # Require a Pub/Sub subscription.
+        # Require Pub/Sub subscription.
         if not known_args.input_subscription:
             parser.error(
                 "--input_subscription is required in cloud mode"
             )
 
-        # Require a valid BigQuery staging table.
+        # Require BigQuery valid staging table.
         if not known_args.output_table:
             parser.error(
                 "--output_table is required in cloud mode"
             )
 
-        # Require a BigQuery error table.
+        # Require BigQuery error table.
         if not known_args.error_table:
             parser.error(
                 "--error_table is required in cloud mode"
             )
 
     # ------------------------------------------
-    # 10B. VALIDATE LOCAL EXECUTION CONFIGURATION
+    # 10C. VALIDATE LOCAL CONFIGURATION
     # ------------------------------------------
 
     else:
 
-        # Convert the local input path into a Path object.
-        input_path = Path(known_args.input_file)
+        # Convert input file into a Path object.
+        input_path = Path(
+            known_args.input_file
+        )
 
-        # Stop execution if the input file does not exist.
+        # Verify that the input file exists.
         if not input_path.is_file():
             parser.error(
                 f"Local input file does not exist: {input_path}"
             )
 
-        # Create the local output directory if necessary.
-        Path(known_args.output_dir).mkdir(
+        # Create the output directory if needed.
+        Path(
+            known_args.output_dir
+        ).mkdir(
             parents=True,
             exist_ok=True,
         )
@@ -826,19 +955,20 @@ def run():
     )
 
     # ------------------------------------------
-    # 10C. CREATE THE APACHE BEAM PIPELINE
+    # 10D. CREATE THE BEAM PIPELINE
     # ------------------------------------------
 
-    # Apache Beam manages pipeline execution and resources.
+    # The context manager waits for bounded local
+    # pipelines to finish and handles pipeline resources.
     with beam.Pipeline(options=options) as pipeline:
 
         # ------------------------------------------
-        # 10D. READ THE INPUT DATA
+        # 10E. READ INPUT DATA
         # ------------------------------------------
 
         if known_args.mode == "local":
 
-            # Read JSONL records from the local file.
+            # Read records from the local JSONL file.
             input_records = (
                 pipeline
                 | "ReadLocalJSONL"
@@ -849,23 +979,25 @@ def run():
 
         else:
 
-            # Read message payloads from the Pub/Sub subscription.
-            # Pub/Sub message attributes are not needed by this pipeline.
+            # Read message payloads from Pub/Sub.
+            # Pub/Sub attributes are not needed here.
             input_records = (
                 pipeline
                 | "ReadFromPubSubSubscription"
                 >> beam.io.ReadFromPubSub(
-                    subscription=known_args.input_subscription,
+                    subscription=(
+                        known_args.input_subscription
+                    ),
                     with_attributes=False,
                 )
             )
 
         # ------------------------------------------
-        # 10E. PARSE, VALIDATE, AND TRANSFORM
+        # 10F. PARSE, VALIDATE, AND TRANSFORM
         # ------------------------------------------
 
-        # Apply the processing function to each incoming message.
-        # Separate successful and failed records using tagged outputs.
+        # Apply the processing function.
+        # Separate valid and invalid records using tags.
         processing_results = (
             input_records
             | "ParseValidateTransform"
@@ -877,46 +1009,78 @@ def run():
             )
         )
 
-        # Extract the valid records.
-        valid_records = processing_results[VALID_TAG]
+        # Extract valid records.
+        valid_records = processing_results[
+            VALID_TAG
+        ]
 
-        # Extract the invalid records.
-        error_records = processing_results[ERROR_TAG]
+        # Extract invalid records.
+        error_records = processing_results[
+            ERROR_TAG
+        ]
 
         # ------------------------------------------
-        # 10F. APPLY EVENT-TIME WINDOWING
+        # 10G. APPLY THE APPROPRIATE WINDOWING
         # ------------------------------------------
 
-        # Group valid events into fixed 60-second event-time windows.
-        windowed_records = (
-            valid_records
-            | "ApplyEventTimeWindows"
-            >> beam.WindowInto(
-                beam.window.FixedWindows(
-                    WINDOW_SIZE_SECONDS
-                ),
+        if known_args.mode == "local":
 
-                # Emit records after the event-time watermark passes.
-                # Accept late records and trigger another pane when one arrives.
-                trigger=trigger.AfterWatermark(
-                    late=trigger.AfterCount(1)
-                ),
-
-                # Retain accumulated records for late-pane processing.
-                accumulation_mode=(
-                    trigger.AccumulationMode.ACCUMULATING
-                ),
-
-                # Allow late events for up to one hour.
-                allowed_lateness=ALLOWED_LATENESS_SECONDS,
+            # Local input is a bounded file.
+            #
+            # Use one global window so all records in the
+            # test file can be grouped by order ID together.
+            #
+            # This gives the local test a true global
+            # deduplication result across that input file.
+            windowed_records = (
+                valid_records
+                | "ApplyLocalGlobalWindow"
+                >> beam.WindowInto(
+                    beam.window.GlobalWindows()
+                )
             )
-        )
+
+        else:
+
+            # Cloud input is an unbounded Pub/Sub stream.
+            #
+            # Use fixed 60-second event-time windows.
+            windowed_records = (
+                valid_records
+                | "ApplyCloudEventTimeWindows"
+                >> beam.WindowInto(
+                    beam.window.FixedWindows(
+                        WINDOW_SIZE_SECONDS
+                    ),
+
+                    # Emit after the event-time watermark passes.
+                    # Fire another pane when a late event arrives.
+                    trigger=trigger.AfterWatermark(
+                        late=trigger.AfterCount(1)
+                    ),
+
+                    # Do not accumulate earlier pane contents
+                    # into later panes.
+                    #
+                    # This reduces repeated pane contents,
+                    # but does not guarantee global uniqueness.
+                    accumulation_mode=(
+                        trigger.AccumulationMode.DISCARDING
+                    ),
+
+                    # Retain window state for late events
+                    # for up to one hour.
+                    allowed_lateness=(
+                        ALLOWED_LATENESS_SECONDS
+                    ),
+                )
+            )
 
         # ------------------------------------------
-        # 10G. GROUP RECORDS BY ORDER ID
+        # 10H. GROUP RECORDS BY ORDER ID
         # ------------------------------------------
 
-        # Create a key-value pair using order ID as the key.
+        # Create key-value pairs using order ID.
         keyed_records = (
             windowed_records
             | "KeyRecordsByOrderId"
@@ -928,7 +1092,8 @@ def run():
             )
         )
 
-        # Group records with the same order ID within each event-time window.
+        # Group records with the same order ID
+        # within the selected window and pane.
         grouped_records = (
             keyed_records
             | "GroupRecordsByOrderId"
@@ -936,11 +1101,11 @@ def run():
         )
 
         # ------------------------------------------
-        # 10H. DEDUPLICATE RECORDS
+        # 10I. DEDUPLICATE GROUPED RECORDS
         # ------------------------------------------
 
-        # Keep the most recently ingested record for each order ID
-        # within each event-time window.
+        # Retain the newest-ingested record
+        # from each grouped collection.
         deduplicated_records = (
             grouped_records
             | "DeduplicateOrderRecords"
@@ -950,17 +1115,17 @@ def run():
         )
 
         # ------------------------------------------
-        # 10I. WRITE OUTPUTS
+        # 10J. WRITE OUTPUTS
         # ------------------------------------------
 
         if known_args.mode == "local":
 
-            # Convert the output directory into a Path object.
+            # Convert output directory into a Path object.
             output_directory = Path(
                 known_args.output_dir
             )
 
-            # Write valid and error records to local JSONL files.
+            # Write valid and error records locally.
             write_local_outputs(
                 deduplicated_records,
                 error_records,
@@ -969,7 +1134,7 @@ def run():
 
         else:
 
-            # Write valid and error records to BigQuery.
+            # Append valid and error records to BigQuery.
             write_bigquery_outputs(
                 deduplicated_records,
                 error_records,
@@ -977,7 +1142,7 @@ def run():
                 known_args.error_table,
             )
 
-    # Log successful pipeline completion or submission.
+    # Log pipeline completion.
     logger.info(
         "Pipeline execution completed or was successfully submitted."
     )
@@ -988,7 +1153,6 @@ def run():
 # ============================================================
 
 # Execute the pipeline only when this file is run directly.
-# Importing this module will not start the pipeline.
 if __name__ == "__main__":
 
     # Start pipeline execution.
