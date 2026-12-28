@@ -1,10 +1,5 @@
-﻿
-# ============================================================
-# GCP CLOUD-NATIVE DATA PLATFORM
-# FILE: src/generate_data.py
-# PURPOSE:
-# Generate sample batch and streaming datasets for the
-# GCP Cloud-Native Data Platform.
+﻿# PURPOSE:
+# Generate sample batch and streaming datasets for the GCP Cloud-Native Data Platform.
 #
 # GENERATED FILES:
 # 1. orders_batch.parquet
@@ -22,7 +17,6 @@
 # NOTE:
 # This file generates local sample data only.
 # It does not upload data to GCP or publish Pub/Sub messages.
-# ============================================================
 
 
 # Import json to convert Python dictionaries into JSON strings.
@@ -43,12 +37,10 @@ import fastavro
 # Import pandas to create DataFrames and Parquet files.
 import pandas as pd
 
-
-# ============================================================
 # 1. PROJECT DIRECTORY CONFIGURATION
-# ============================================================
 
 # Get the absolute path of the current Python file.
+# .resolve() is used to convert a path into its absolute path.
 SCRIPT_PATH = Path(__file__).resolve()
 
 # Move two directory levels up to reach the project root.
@@ -60,11 +52,7 @@ DATA_DIR = PROJECT_ROOT / "data"
 # Create the data directory if it does not already exist.
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-
-# ============================================================
 # 2. TIMESTAMP GENERATION
-# ============================================================
-
 # Get the current date and time in UTC.
 # Remove microseconds to keep timestamps consistent.
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
@@ -79,11 +67,7 @@ TS_LATE = (
     NOW - timedelta(minutes=20)
 ).isoformat().replace("+00:00", "Z")
 
-
-# ============================================================
 # 3. COMMON ORDER DATA DEFINITIONS
-# ============================================================
-
 # Define the sample Parquet batch records.
 # These records contain valid, duplicate, and invalid data.
 PARQUET_RECORDS = [
@@ -257,10 +241,7 @@ AVRO_SCHEMA = {
 }
 
 
-# ============================================================
 # 5. PARQUET BATCH DATA GENERATION
-# ============================================================
-
 def generate_parquet_data():
     # Define the output path for the Parquet file.
     output_file = DATA_DIR / "orders_batch.parquet"
@@ -276,10 +257,7 @@ def generate_parquet_data():
     return output_file, len(PARQUET_RECORDS)
 
 
-# ============================================================
 # 6. AVRO BATCH DATA GENERATION
-# ============================================================
-
 def generate_avro_data():
     # Define the output path for the Avro file.
     output_file = DATA_DIR / "orders_batch.avro"
@@ -294,10 +272,7 @@ def generate_avro_data():
     return output_file, len(AVRO_RECORDS)
 
 
-# ============================================================
 # 7. STREAMING JSONL DATA GENERATION
-# ============================================================
-
 def write_jsonl_file(output_file, records):
     # Open the output file in UTF-8 text write mode.
     with open(output_file, "w", encoding="utf-8") as file:
@@ -369,10 +344,7 @@ def generate_streaming_data():
     )
 
 
-# ============================================================
 # 8. GENERATED FILE VALIDATION
-# ============================================================
-
 def validate_generated_files(generated_files):
     # Print the validation section heading.
     print("\n========== GENERATED FILE VALIDATION ==========")

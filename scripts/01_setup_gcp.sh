@@ -1,7 +1,6 @@
 
 #!/bin/bash
 
-# ============================================================
 # FILE: 01_gcp_setup.sh
 # PROJECT: GCP Cloud-Native Data Platform
 #
@@ -277,7 +276,7 @@ for API in "${REQUIRED_APIS[@]}"; do
     # grep - searches for text or patterns
     # -F - Searches for fixed string
     # -x - Requires the entire line to match exactly
-    # -q - Quiet mode: doesn't disolay matching text; only returns success or failure
+    # -q - Quiet mode: doesn't display matching text; only returns success or failure
     if grep -Fxq "$API" <<< "$ENABLED_APIS"; then
 
         # Display successful API verification.
