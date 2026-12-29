@@ -211,9 +211,7 @@ echo "Checking access to GCP project..."
 # If this command succeeds, the authenticated account
 # can access the specified project.
 
-gcloud projects describe "$PROJECT_ID" 
-    --project="$PROJECT_ID" 
-    >/dev/null
+gcloud projects describe "$PROJECT_ID" --project="$PROJECT_ID" >/dev/null
 
 
 echo "GCP project access verified."
@@ -320,9 +318,7 @@ echo "============================================================"
 #
 # APIs that are already enabled do not need to be enabled again.
 
-gcloud services enable "${REQUIRED_APIS[@]}" 
-    --project="$PROJECT_ID" 
-    --quiet
+gcloud services enable "${REQUIRED_APIS[@]}" --project="$PROJECT_ID" --quiet
 
 
 echo ""
@@ -344,12 +340,7 @@ echo "============================================================"
 # --enabled = List enabled APIs.
 # --format=value(config.name) = Return only API service names.
 
-ENABLED_APIS=$(
-    gcloud services list 
-        --enabled 
-        --project="$PROJECT_ID" 
-        --format="value(config.name)"
-)
+ENABLED_APIS=$(gcloud services list --enabled --project="$PROJECT_ID" --format="value(config.name)")
 
 
 # Initialize the missing API counter.
