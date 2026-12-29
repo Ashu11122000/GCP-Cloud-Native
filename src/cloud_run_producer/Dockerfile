@@ -1,5 +1,18 @@
 
 # ============================================================
+# FILE: src/cloud_run_producer/Dockerfile
+# PROJECT: GCP Cloud-Native Data Platform
+#
+# PURPOSE:
+# Build a Docker image for the FastAPI Cloud Run ingestion API.
+#
+# IMPORTANT:
+# Docker build context must be the project root because
+# main.py and requirements-cloud-run.txt are located there.
+# ============================================================
+
+
+# ============================================================
 # 1. BASE PYTHON IMAGE
 # ============================================================
 
@@ -25,10 +38,10 @@ WORKDIR /app
 # 3. INSTALL CLOUD RUN DEPENDENCIES
 # ============================================================
 
-# Copy the Cloud Run-specific dependency file.
+# Copy the Cloud Run-specific dependency file from the project root.
 COPY requirements-cloud-run.txt ./requirements.txt
 
-# Upgrade pip and install only the required Cloud Run packages.
+# Upgrade pip and install required Cloud Run packages.
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
@@ -37,8 +50,9 @@ RUN pip install --no-cache-dir --upgrade pip && \
 # 4. COPY FASTAPI APPLICATION
 # ============================================================
 
-# Copy the Cloud Run application into the container.
-COPY src/cloud_run_producer/main.py ./main.py
+# Copy main.py from the project root into the container.
+# Docker build context must be the project root.
+COPY main.py ./main.py
 
 
 # ============================================================
@@ -53,6 +67,7 @@ EXPOSE 8080
 # 6. START FASTAPI APPLICATION
 # ============================================================
 
-# Start Uvicorn and use the PORT environment variable
-# provided by Cloud Run, defaulting to 8080 locally.
+# Start the Uvicorn server.
+# Use Cloud Run's PORT environment variable when available.
+# Default to port 8080 for local Docker execution.
 CMD ["sh", "-c", "exec uvicorn main:app --host 0.0.0.0 --port ${PORT:-8080}"]

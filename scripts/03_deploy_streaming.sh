@@ -6,15 +6,16 @@
 # PROJECT: GCP Cloud-Native Data Platform
 #
 # PURPOSE:
-# 1. Verify GCP authentication and project configuration.
-# 2. Verify Cloud Storage and BigQuery resources.
-# 3. Create or verify the Pub/Sub Avro schema.
-# 4. Create or verify the schema-bound Pub/Sub topic.
-# 5. Create or verify the Pub/Sub subscription.
-# 6. Create or verify the Artifact Registry repository.
-# 7. Build and push the Cloud Run Docker image.
-# 8. Deploy the Cloud Run ingestion API.
-# 9. Start the Apache Beam streaming pipeline on Dataflow.
+# 1. Configure Linux PATH and Docker credential helper.
+# 2. Verify GCP authentication and project configuration.
+# 3. Verify Cloud Storage and BigQuery resources.
+# 4. Create or verify the Pub/Sub Avro schema.
+# 5. Create or verify the schema-bound Pub/Sub topic.
+# 6. Create or verify the Pub/Sub subscription.
+# 7. Create or verify the Artifact Registry repository.
+# 8. Build and push the Cloud Run Docker image.
+# 9. Deploy the Cloud Run ingestion API.
+# 10. Start the Apache Beam streaming pipeline on Dataflow.
 #
 # ARCHITECTURE:
 #
@@ -24,13 +25,13 @@
 # Cloud Run FastAPI
 #       |
 #       v
-# Pub/Sub Schema
+# Pub/Sub Avro Schema
 #       |
 #       v
-# Schema-bound Topic
+# Schema-bound Pub/Sub Topic
 #       |
 #       v
-# Subscription
+# Pub/Sub Subscription
 #       |
 #       v
 # Apache Beam / Dataflow
@@ -47,13 +48,33 @@
 
 
 # ============================================================
+# 0. CONFIGURE LINUX PATH AND DOCKER CREDENTIAL HELPER
+# ============================================================
+
+# Add the native Linux Google Cloud SDK directory.
+# Keep standard Linux directories in PATH as well.
+
+export PATH="/snap/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+# Verify Docker credential helper.
+if ! command -v docker-credential-gcloud >/dev/null 2>&1; then
+    echo "ERROR: Docker credential helper was not found."
+    echo "Expected: /snap/bin/docker-credential-gcloud"
+    exit 1
+fi
+
+echo "Docker credential helper: $(command -v docker-credential-gcloud)"
+
+
+# ============================================================
 # 1. ENABLE SCRIPT SAFETY SETTINGS
 # ============================================================
 
-# Stop when a command fails.
-# -E allows the ERR trap to be inherited by functions.
-# -u stops the script when an undefined variable is used.
-# -o pipefail makes a pipeline fail if any command fails.
+# -e: Stop when an eligible command fails.
+# -E: Allow ERR trap inheritance.
+# -u: Stop when an undefined variable is used.
+# pipefail: Fail a pipeline if any command in it fails.
+
 set -Eeuo pipefail
 
 # Display useful information if an unexpected command fails.
@@ -67,8 +88,7 @@ trap 'STATUS=$?; echo "ERROR: Script failed near line $LINENO."; echo "Failed co
 # Get the directory containing this script.
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-# Move two levels up:
-# scripts/03_deploy_streaming.sh -> project root.
+# Move one level up from scripts to the project root.
 PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
 # Change to the project root.
@@ -81,9 +101,7 @@ echo "Project directory: $PROJECT_ROOT"
 # 3. CONFIGURE GOOGLE CLOUD AUTHENTICATION
 # ============================================================
 
-# Your Google Cloud CLI authentication is stored in Windows.
-# WSL Bash uses a different HOME directory.
-# Therefore, point Bash to the existing Windows configuration.
+# Use the existing Windows Google Cloud configuration from WSL.
 
 WINDOWS_GCLOUD_CONFIG="/mnt/c/Users/Ashish/AppData/Roaming/gcloud"
 
@@ -151,8 +169,7 @@ STAGING_LOCATION="gs://$BUCKET_NAME/dataflow/staging"
 # Cloud Run public access setting.
 # true  = allow unauthenticated HTTP requests.
 # false = require authentication.
-#
-# Set to true only if public API access is intentional.
+
 ALLOW_UNAUTHENTICATED="true"
 
 
@@ -165,19 +182,19 @@ echo "============================================================"
 echo "STARTING STREAMING DEPLOYMENT"
 echo "============================================================"
 
-echo "Project:             $PROJECT_ID"
-echo "Region:              $REGION"
-echo "Bucket:              $BUCKET_NAME"
-echo "Cloud Run service:   $SERVICE_NAME"
-echo "Pub/Sub topic:       $TOPIC_NAME"
-echo "Pub/Sub subscription:$SUBSCRIPTION_NAME"
-echo "Pub/Sub schema:      $SCHEMA_NAME"
-echo "BigQuery output:     $BQ_OUTPUT_TABLE"
-echo "BigQuery errors:     $BQ_ERROR_TABLE"
+echo "Project:              $PROJECT_ID"
+echo "Region:               $REGION"
+echo "Bucket:               $BUCKET_NAME"
+echo "Cloud Run service:    $SERVICE_NAME"
+echo "Pub/Sub topic:        $TOPIC_NAME"
+echo "Pub/Sub subscription: $SUBSCRIPTION_NAME"
+echo "Pub/Sub schema:       $SCHEMA_NAME"
+echo "BigQuery output:      $BQ_OUTPUT_TABLE"
+echo "BigQuery errors:      $BQ_ERROR_TABLE"
 
 
 # ============================================================
-# 6. VERIFY REQUIRED LOCAL COMMANDS
+# 6. VERIFY REQUIRED LOCAL COMMANDS AND PYTHON ENVIRONMENT
 # ============================================================
 
 # Check Google Cloud CLI.
@@ -198,11 +215,66 @@ if ! command -v docker >/dev/null 2>&1; then
     exit 1
 fi
 
-# Check Python.
-if ! command -v python >/dev/null 2>&1; then
-    echo "ERROR: Python is not available in PATH."
+# ------------------------------------------------------------
+# Select the Python interpreter.
+#
+# Priority:
+# 1. Existing WSL virtual environment.
+# 2. Python 3 available in PATH.
+# 3. Python available in PATH.
+#
+# The WSL virtual environment already contains Apache Beam
+# 2.78.0, so use it instead of system Python.
+# ------------------------------------------------------------
+
+if [[ -x "$PROJECT_ROOT/.venv-wsl/bin/python" ]]; then
+
+    PYTHON_CMD="$PROJECT_ROOT/.venv-wsl/bin/python"
+
+    echo "Using existing WSL virtual environment."
+
+elif command -v python3 >/dev/null 2>&1; then
+
+    PYTHON_CMD="$(command -v python3)"
+
+elif command -v python >/dev/null 2>&1; then
+
+    PYTHON_CMD="$(command -v python)"
+
+else
+
+    echo "ERROR: Python or Python 3 is not available in PATH."
     exit 1
+
 fi
+
+# Verify that the selected Python interpreter works.
+if ! "$PYTHON_CMD" --version >/dev/null 2>&1; then
+
+    echo "ERROR: Selected Python interpreter is not working."
+    echo "Python command: $PYTHON_CMD"
+    exit 1
+
+fi
+
+# Verify that Apache Beam is installed in the selected environment.
+if ! "$PYTHON_CMD" -c "import apache_beam" >/dev/null 2>&1; then
+
+    echo "ERROR: Apache Beam is not installed in the selected Python environment."
+    echo "Python command: $PYTHON_CMD"
+    echo "Expected version: 2.78.0"
+    echo "Check requirements-dataflow.txt."
+    exit 1
+
+fi
+
+# Display the Python and Apache Beam versions.
+echo "Using Python command: $PYTHON_CMD"
+
+"$PYTHON_CMD" --version
+
+"$PYTHON_CMD" -c \
+    "import apache_beam; print('Apache Beam version:', apache_beam.__version__)"
 
 # Check date command.
 if ! command -v date >/dev/null 2>&1; then
@@ -210,6 +282,9 @@ if ! command -v date >/dev/null 2>&1; then
     exit 1
 fi
 
+echo "Using gcloud: $(command -v gcloud)"
+echo "Using bq: $(command -v bq)"
+echo "Using Docker: $(command -v docker)"
 echo "All required local commands are available."
 
 
@@ -266,6 +341,7 @@ if ! gcloud auth print-access-token >/dev/null 2>&1; then
 fi
 
 echo "Google Cloud authentication verified."
+echo "Active account: $ACTIVE_ACCOUNT"
 
 
 # ============================================================
@@ -295,7 +371,6 @@ if [[ "$ACTIVE_PROJECT" != "$PROJECT_ID" ]]; then
 fi
 
 echo "GCP project access verified."
-echo "Active account: $ACTIVE_ACCOUNT"
 echo "Active project: $ACTIVE_PROJECT"
 
 
@@ -387,9 +462,8 @@ else
 
     echo "Pub/Sub Avro schema already exists."
 
-    # An existing schema is not automatically replaced.
-    # Its definition must be compared with the local file.
-    echo "IMPORTANT: Confirm that the existing schema definition matches:"
+    # Existing schema is not automatically replaced.
+    echo "Confirm that the existing schema matches:"
     echo "$SCHEMA_FILE"
 
 fi
@@ -406,7 +480,7 @@ if ! gcloud pubsub topics describe "$TOPIC_NAME" \
 
     echo "Creating schema-bound Pub/Sub topic..."
 
-    # Create the topic and attach the Avro schema.
+    # Create topic and attach the Avro schema.
     # JSON encoding means publishers send JSON-formatted messages.
     gcloud pubsub topics create "$TOPIC_NAME" \
         --schema="$SCHEMA_NAME" \
@@ -415,45 +489,45 @@ if ! gcloud pubsub topics describe "$TOPIC_NAME" \
 
     echo "Pub/Sub topic created."
 
-    if [[ "$TOPIC_SCHEMA" != *"/schemas/$SCHEMA_NAME" ]]; then
+else
 
     echo "Pub/Sub topic already exists."
 
-    # Retrieve the schema attached to the existing topic.
-    TOPIC_SCHEMA="$(
-        gcloud pubsub topics describe "$TOPIC_NAME" \
-            --project="$PROJECT_ID" \
-            --format="value(schemaSettings.schema)"
-    )"
+fi
 
-    # Verify the expected schema is attached.
-    if [[ "$TOPIC_SCHEMA" != *"/schemas/$SCHEMA_NAME" ]]; then
+# Retrieve the schema attached to the topic.
+TOPIC_SCHEMA="$(
+    gcloud pubsub topics describe "$TOPIC_NAME" \
+        --project="$PROJECT_ID" \
+        --format="value(schemaSettings.schema)"
+)"
 
-        echo "ERROR: Existing topic is not attached to $SCHEMA_NAME."
-        echo "Existing schema: $TOPIC_SCHEMA"
-        exit 1
+# Verify the expected schema is attached.
+if [[ "$TOPIC_SCHEMA" != *"/schemas/$SCHEMA_NAME" ]]; then
 
-    fi
-
-    # Retrieve the configured message encoding.
-    TOPIC_ENCODING="$(
-        gcloud pubsub topics describe "$TOPIC_NAME" \
-            --project="$PROJECT_ID" \
-            --format="value(schemaSettings.encoding)"
-    )"
-
-    # Verify JSON message encoding.
-    if [[ "${TOPIC_ENCODING^^}" != "JSON" ]]; then
-
-        echo "ERROR: Existing topic does not use JSON encoding."
-        echo "Existing encoding: $TOPIC_ENCODING"
-        exit 1
-
-    fi
-
-    echo "Existing Pub/Sub topic configuration verified."
+    echo "ERROR: Topic is not attached to $SCHEMA_NAME."
+    echo "Existing schema: $TOPIC_SCHEMA"
+    exit 1
 
 fi
+
+# Retrieve the configured message encoding.
+TOPIC_ENCODING="$(
+    gcloud pubsub topics describe "$TOPIC_NAME" \
+        --project="$PROJECT_ID" \
+        --format="value(schemaSettings.encoding)"
+)"
+
+# Verify JSON message encoding.
+if [[ "${TOPIC_ENCODING^^}" != "JSON" ]]; then
+
+    echo "ERROR: Existing topic does not use JSON encoding."
+    echo "Existing encoding: $TOPIC_ENCODING"
+    exit 1
+
+fi
+
+echo "Pub/Sub topic schema and encoding verified."
 
 
 # ============================================================
@@ -474,31 +548,31 @@ if ! gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME" \
 
     echo "Pub/Sub subscription created."
 
-fi
+else
 
     echo "Pub/Sub subscription already exists."
 
-    # Retrieve the topic connected to the subscription.
-    SUBSCRIPTION_TOPIC="$(
-        gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME" \
-            --project="$PROJECT_ID" \
-            --format="value(topic)"
-    )"
+fi
 
-    EXPECTED_TOPIC="projects/$PROJECT_ID/topics/$TOPIC_NAME"
+# Retrieve the topic connected to the subscription.
+SUBSCRIPTION_TOPIC="$(
+    gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME" \
+        --project="$PROJECT_ID" \
+        --format="value(topic)"
+)"
 
-    # Verify the subscription is connected to the expected topic.
-    if [[ "$SUBSCRIPTION_TOPIC" != "$EXPECTED_TOPIC" ]]; then
+EXPECTED_TOPIC="projects/$PROJECT_ID/topics/$TOPIC_NAME"
 
-        echo "ERROR: Subscription is connected to another topic."
-        echo "Existing topic: $SUBSCRIPTION_TOPIC"
-        exit 1
+# Verify the subscription is connected to the expected topic.
+if [[ "$SUBSCRIPTION_TOPIC" != "$EXPECTED_TOPIC" ]]; then
 
-    fi
-
-    echo "Existing Pub/Sub subscription verified."
+    echo "ERROR: Subscription is connected to another topic."
+    echo "Existing topic: $SUBSCRIPTION_TOPIC"
+    exit 1
 
 fi
+
+echo "Pub/Sub subscription configuration verified."
 
 
 # ============================================================
@@ -526,22 +600,25 @@ else
 
     echo "Artifact Registry repository already exists."
 
-    # Verify that the repository uses Docker format.
-    REPOSITORY_FORMAT="$(
-        gcloud artifacts repositories describe "$REPOSITORY_NAME" \
-            --location="$REGION" \
-            --project="$PROJECT_ID" \
-            --format="value(format)"
-    )"
+fi
 
-    if [[ "${REPOSITORY_FORMAT^^}" != "DOCKER" ]]; then
-        echo "ERROR: Artifact Registry repository is not Docker format."
-        exit 1
-    fi
+# Verify that the repository uses Docker format.
+REPOSITORY_FORMAT="$(
+    gcloud artifacts repositories describe "$REPOSITORY_NAME" \
+        --location="$REGION" \
+        --project="$PROJECT_ID" \
+        --format="value(format)"
+)"
 
-    echo "Artifact Registry Docker repository verified."
+if [[ "${REPOSITORY_FORMAT^^}" != "DOCKER" ]]; then
+
+    echo "ERROR: Artifact Registry repository is not Docker format."
+    echo "Existing format: $REPOSITORY_FORMAT"
+    exit 1
 
 fi
+
+echo "Artifact Registry Docker repository verified."
 
 
 # ============================================================
@@ -551,6 +628,20 @@ fi
 # Configure Docker to authenticate with Artifact Registry.
 gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
 
+# Verify the helper can retrieve Artifact Registry credentials.
+echo "Testing Artifact Registry credential lookup..."
+
+if ! printf '%s\n' "https://$REGION-docker.pkg.dev" \
+    | docker-credential-gcloud get >/dev/null; then
+
+    echo "ERROR: Artifact Registry credential lookup failed."
+    exit 1
+
+fi
+
+echo "Artifact Registry authentication verified."
+
+# Generate a unique image tag.
 IMAGE_TAG="$(date -u +%Y%m%d%H%M%S)"
 
 IMAGE_URI="$REGION-docker.pkg.dev/$PROJECT_ID/$REPOSITORY_NAME/$IMAGE_NAME:$IMAGE_TAG"
@@ -581,7 +672,7 @@ echo "Docker Engine is available."
 echo ""
 echo "Building Cloud Run Docker image..."
 
-# Build the image using the project's Dockerfile.
+# Build using the project's Dockerfile.
 # The final dot specifies the project root as the build context.
 docker build \
     --file "$DOCKERFILE" \
@@ -664,8 +755,7 @@ echo "Cloud Run service URL: $SERVICE_URL"
 # 22. GENERATE DATAFLOW JOB NAME
 # ============================================================
 
-# Generate a unique job name using the current date and time.
-# The shorter name stays within Dataflow job-name length limits.
+# Generate a unique job name using UTC date and time.
 JOB_NAME="orders-stream-$(date -u +%Y%m%d-%H%M%S)"
 
 echo "Dataflow job name: $JOB_NAME"
@@ -688,7 +778,7 @@ echo "Submitting Apache Beam streaming pipeline to Dataflow..."
 # 7. Writes valid records to BigQuery staging.
 # 8. Writes invalid records to the BigQuery error table.
 
-python "$PIPELINE_FILE" \
+"$PYTHON_CMD" "$PIPELINE_FILE" \
     --mode cloud \
     --input_subscription="projects/$PROJECT_ID/subscriptions/$SUBSCRIPTION_NAME" \
     --output_table="$BQ_OUTPUT_TABLE" \

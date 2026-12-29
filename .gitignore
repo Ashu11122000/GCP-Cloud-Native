@@ -5,6 +5,7 @@ output/
 .env
 *.json
 !data/*.jsonl
+.venv-wsl/
 
 # Generated sample datasets (created by src/generate_data.py)
 data/orders_batch.avro

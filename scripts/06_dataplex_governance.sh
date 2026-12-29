@@ -73,7 +73,7 @@ echo "Lake: $LAKE_NAME"
 # 3. CHECK REQUIRED COMMAND-LINE TOOLS
 # ==========================================================
 
-for COMMAND in gcloud bq python; do
+for COMMAND in gcloud bq python3; do
 
     if ! command -v "$COMMAND" >/dev/null 2>&1; then
         echo "ERROR: Required command not found: $COMMAND"
@@ -273,7 +273,7 @@ find_existing_asset() {
                 --location="$REGION" \
                 --project="$PROJECT_ID" \
                 --format=json |
-            python -c '
+            python3 -c '
 import json
 import sys
 
