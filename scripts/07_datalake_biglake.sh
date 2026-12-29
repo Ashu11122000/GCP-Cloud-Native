@@ -8,6 +8,16 @@
 #
 # BigLake allows BigQuery to query files directly from GCS
 # without copying those files into native BigQuery tables.
+#
+# This script:
+# 1. Configures GCP authentication.
+# 2. Checks the required GCP resources.
+# 3. Enables the required Google Cloud APIs.
+# 4. Creates a BigQuery Cloud Resource Connection.
+# 5. Retrieves the connection service account.
+# 6. Grants the connection service account GCS read access.
+# 7. Creates BigLake Parquet and Avro external tables.
+# 8. Verifies and tests both tables.
 # ==========================================================
 
 
@@ -22,7 +32,7 @@ trap 'status=$?; echo "ERROR: BigLake setup failed near line $LINENO (exit code:
 
 
 # ==========================================================
-# 1. GCP PROJECT CONFIGURATION
+# 2. GCP PROJECT CONFIGURATION
 # ==========================================================
 
 PROJECT_ID="bigquery-practice-lab"
@@ -33,7 +43,7 @@ GCS_URI="gs://$BUCKET_NAME"
 
 
 # ==========================================================
-# 2. BIGQUERY CONFIGURATION
+# 3. BIGQUERY CONFIGURATION
 # ==========================================================
 
 RAW_DATASET="raw"
@@ -47,7 +57,7 @@ AVRO_TABLE="bl_orders_avro"
 
 
 # ==========================================================
-# 3. CLOUD STORAGE FILE CONFIGURATION
+# 4. CLOUD STORAGE FILE CONFIGURATION
 # ==========================================================
 
 # IMPORTANT:
@@ -61,7 +71,7 @@ AVRO_URI="$GCS_BATCH_FOLDER/orders_batch.avro"
 
 
 # ==========================================================
-# 4. STARTING MESSAGE
+# 5. STARTING MESSAGE
 # ==========================================================
 
 echo "=========================================="
@@ -77,7 +87,7 @@ echo "Avro file: $AVRO_URI"
 
 
 # ==========================================================
-# 5. CHECK REQUIRED COMMAND-LINE TOOLS
+# 6. CHECK REQUIRED COMMAND-LINE TOOLS
 # ==========================================================
 
 echo "Checking required command-line tools..."
@@ -124,7 +134,7 @@ echo "Active project: $PROJECT_ID"
 
 
 # ==========================================================
-# 7. ENABLE REQUIRED GOOGLE CLOUD APIS
+# 8. ENABLE REQUIRED GOOGLE CLOUD APIS
 # ==========================================================
 
 echo "Enabling required Google Cloud APIs..."
@@ -163,7 +173,11 @@ echo "BigQuery raw dataset exists."
 # 9. VERIFY CLOUD STORAGE PARQUET FILE
 # ==========================================================
 
-echo "Checking Parquet file in Cloud Storage..."
+echo "Checking Cloud Storage bucket..."
+
+# Verify that the Cloud Storage bucket exists.
+if ! gcloud storage buckets describe "$GCS_URI" \
+    --project="$PROJECT_ID" >/dev/null 2>&1; then
 
 if ! gcloud storage ls "$PARQUET_URI" >/dev/null 2>&1; then
 
@@ -235,6 +249,8 @@ else
 
 fi
 
+echo "BigQuery connection is available."
+
 
 # ==========================================================
 # 12. RETRIEVE CONNECTION SERVICE ACCOUNT
@@ -245,7 +261,7 @@ echo "Retrieving BigQuery connection service account..."
 CONNECTION_DETAILS=$(bq show \
     --connection \
     --format=prettyjson \
-    "$CONNECTION_FULL_NAME")
+    "$CONNECTION_FULL_NAME")"
 
 
 # Extract the service account email from the connection JSON.
@@ -287,7 +303,7 @@ if not service_account:
     sys.exit(1)
 
 print(service_account)
-')
+')"
 
 
 if [[ -z "$CONNECTION_SERVICE_ACCOUNT" ]]; then
@@ -318,11 +334,11 @@ gcloud storage buckets add-iam-policy-binding "$GCS_URI" \
     --role="roles/storage.objectViewer" \
     --project="$PROJECT_ID"
 
-echo "Cloud Storage read permission granted."
+echo "Cloud Storage read permission configured."
 
 
 # ==========================================================
-# 14. WAIT FOR IAM PERMISSION PROPAGATION
+# 17. WAIT FOR IAM PERMISSION PROPAGATION
 # ==========================================================
 
 echo "Waiting for IAM permission propagation..."
@@ -333,7 +349,7 @@ echo "Continuing BigLake setup..."
 
 
 # ==========================================================
-# 15. CREATE BIGLAKE PARQUET EXTERNAL TABLE
+# 18. CREATE BIGLAKE PARQUET EXTERNAL TABLE
 # ==========================================================
 
 echo "Creating BigLake Parquet external table..."
@@ -361,7 +377,7 @@ echo "BigLake Parquet table created successfully."
 
 
 # ==========================================================
-# 16. CREATE BIGLAKE AVRO EXTERNAL TABLE
+# 19. CREATE BIGLAKE AVRO EXTERNAL TABLE
 # ==========================================================
 
 echo "Creating BigLake Avro external table..."
@@ -389,7 +405,7 @@ echo "BigLake Avro table created successfully."
 
 
 # ==========================================================
-# 17. VERIFY BIGLAKE PARQUET TABLE
+# 20. VERIFY BIGLAKE PARQUET TABLE
 # ==========================================================
 
 echo "=========================================="
@@ -403,7 +419,7 @@ bq show \
 
 
 # ==========================================================
-# 18. VERIFY BIGLAKE AVRO TABLE
+# 21. VERIFY BIGLAKE AVRO TABLE
 # ==========================================================
 
 echo "=========================================="
@@ -417,7 +433,7 @@ bq show \
 
 
 # ==========================================================
-# 19. TEST BIGLAKE PARQUET TABLE
+# 22. TEST BIGLAKE PARQUET TABLE
 # ==========================================================
 
 echo "=========================================="
@@ -430,9 +446,11 @@ bq query \
     --use_legacy_sql=false \
     "SELECT * FROM \`$PROJECT_ID.$RAW_DATASET.$PARQUET_TABLE\` LIMIT 5;"
 
+echo "Parquet table query completed."
+
 
 # ==========================================================
-# 20. TEST BIGLAKE AVRO TABLE
+# 23. TEST BIGLAKE AVRO TABLE
 # ==========================================================
 
 echo "=========================================="
@@ -445,9 +463,11 @@ bq query \
     --use_legacy_sql=false \
     "SELECT * FROM \`$PROJECT_ID.$RAW_DATASET.$AVRO_TABLE\` LIMIT 5;"
 
+echo "Avro table query completed."
+
 
 # ==========================================================
-# 21. COMPLETION MESSAGE
+# 24. COMPLETION MESSAGE
 # ==========================================================
 
 echo "=========================================="
@@ -460,14 +480,23 @@ echo "Region: $REGION"
 echo "BigQuery Connection:"
 echo "$CONNECTION_FULL_NAME"
 
+# Display the connection service account.
+echo "Connection Service Account: $CONNECTION_SERVICE_ACCOUNT"
+
+# Display the Parquet table.
 echo "BigLake Parquet Table:"
 echo "$PROJECT_ID.$RAW_DATASET.$PARQUET_TABLE"
 
+# Display the Avro table.
 echo "BigLake Avro Table:"
 echo "$PROJECT_ID.$RAW_DATASET.$AVRO_TABLE"
 
-echo "GCS Bucket:"
-echo "$GCS_URI"
+# Display the GCS bucket.
+echo "GCS Bucket: $GCS_URI"
+
+# Display the source file locations.
+echo "Parquet File: $PARQUET_URI"
+echo "Avro File: $AVRO_URI"
 
 echo "Parquet Source:"
 echo "$PARQUET_URI"

@@ -39,7 +39,7 @@ trap 'status=$?; echo "ERROR: Catalog metadata setup failed near line $LINENO (e
 
 
 # ==========================================================
-# 1. GCP PROJECT CONFIGURATION
+# 2. WINDOWS / WSL GOOGLE CLOUD AUTHENTICATION
 # ==========================================================
 
 PROJECT_ID="bigquery-practice-lab"
@@ -54,9 +54,28 @@ ASPECT_TYPE_ID="orders-governance"
 
 ENTRY_GROUP_ID="@bigquery"
 
+# CONFIG_DIR = Location of the project's configuration folder.
+
+CONFIG_DIR="$PROJECT_ROOT/config"
+
+# VALUES_FILE = Existing YAML file containing business metadata.
+
+VALUES_FILE="$CONFIG_DIR/orders_aspect_values.yaml"
+
+# ENTRY_ID = Fully qualified BigQuery catalog entry identifier.
+
+ENTRY_ID="bigquery.googleapis.com/projects/$PROJECT_ID/datasets/$DATASET_NAME/tables/$TABLE_NAME"
+
+# ASPECT_TYPE_REFERENCE = Fully qualified Aspect Type reference.
+#
+# Format:
+# PROJECT_ID.LOCATION.ASPECT_TYPE_ID
+
+ASPECT_TYPE_REFERENCE="$PROJECT_ID.$REGION.$ASPECT_TYPE_ID"
+
 
 # ==========================================================
-# 2. PROJECT DIRECTORY CONFIGURATION
+# 4. TEMPORARY FILE CONFIGURATION
 # ==========================================================
 
 # Find the directory containing this script.
@@ -109,11 +128,14 @@ echo "=========================================="
 echo "Starting Catalog Metadata Setup"
 echo "=========================================="
 
-echo "Project: $PROJECT_ID"
+echo "Project Directory: $PROJECT_ROOT"
+echo "GCP Project: $PROJECT_ID"
 echo "Region: $REGION"
 echo "Dataset: $DATASET_NAME"
 echo "Table: $TABLE_NAME"
 echo "Aspect Type: $ASPECT_TYPE_ID"
+
+echo "=========================================="
 
 
 # ==========================================================
@@ -156,7 +178,7 @@ if ! python -c "import yaml" >/dev/null 2>&1; then
 
 fi
 
-echo "Required tools are available."
+echo "Required command-line tools are available."
 
 
 # ==========================================================
@@ -408,7 +430,8 @@ echo "Enabling required APIs..."
 gcloud services enable \
     dataplex.googleapis.com \
     bigquery.googleapis.com \
-    --project="$PROJECT_ID"
+    --project="$PROJECT_ID" \
+    --quiet
 
 echo "Required APIs enabled."
 
@@ -573,6 +596,8 @@ fi
 
 echo "BigQuery catalog entry exists."
 
+echo "Metadata values prepared."
+
 
 # ==========================================================
 # 15. ATTACH METADATA TO BIGQUERY CATALOG ENTRY
@@ -634,7 +659,8 @@ echo "=========================================="
 echo "CATALOG METADATA SETUP COMPLETED"
 echo "=========================================="
 
-echo "GCP Project: $PROJECT_ID"
+echo "GCP Project:"
+echo "$PROJECT_ID"
 
 echo "Authenticated account:"
 echo "$ACTIVE_ACCOUNT"

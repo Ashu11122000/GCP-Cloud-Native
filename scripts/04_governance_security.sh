@@ -1,6 +1,7 @@
 
 #!/bin/bash
 
+# ============================================================
 # PURPOSE:
 # Configure IAM permissions for Cloud Run and Dataflow.
 # Configure BigQuery analyst access and row-level security.
@@ -20,76 +21,185 @@ trap 'status=$?; echo "ERROR: Script failed near line $LINENO (exit code: $statu
 
 
 # ============================================================
-# 1. GCP CONFIGURATION
+# 1. FIND PROJECT ROOT AND CONFIGURE GCP AUTHENTICATION
+# ============================================================
+
+# Find the directory containing this script.
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+# Find the root project directory.
+PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
+# Move into the project root directory.
+cd "$PROJECT_ROOT"
+
+# Define the Windows Google Cloud configuration directory.
+WINDOWS_GCLOUD_CONFIG="/mnt/c/Users/Ashish/AppData/Roaming/gcloud"
+
+# Check whether the Windows Google Cloud configuration exists.
+if [[ -d "$WINDOWS_GCLOUD_CONFIG" ]]; then
+
+    # Use the existing Windows Google Cloud authentication.
+    export CLOUDSDK_CONFIG="$WINDOWS_GCLOUD_CONFIG"
+
+    echo "Using Windows Google Cloud authentication configuration."
+
+else
+
+    # Continue with the default Google Cloud configuration.
+    echo "Using the default Google Cloud authentication configuration."
+
+fi
+
+
+# ============================================================
+# 2. GCP RESOURCE CONFIGURATION
 # ============================================================
 
 PROJECT_ID="bigquery-practice-lab"
+
+# Store the GCP region.
 REGION="us-central1"
 
+# Store the existing Cloud Storage bucket.
 BUCKET_NAME="bigquery-practice-lab-data-lake"
 
-# Cloud Run service account.
-CLOUD_RUN_SA="orders-cloud-run-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+# Store the processed BigQuery dataset name.
+DATASET_NAME="processed"
 
-# Dataflow worker service account.
-DATAFLOW_SA="orders-dataflow-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+# Store the final BigQuery orders table name.
+TABLE_NAME="orders"
 
 # Pub/Sub resources.
 TOPIC_NAME="orders-stream-topic"
 SUBSCRIPTION_NAME="orders-stream-sub"
 
-# BigQuery datasets and tables.
+# Store the raw BigQuery dataset name.
 RAW_DATASET="raw"
-PROCESSED_DATASET="processed"
 
-PROCESSED_TABLE="orders"
-STREAM_TABLE="orders_stream_staging"
+# Store the streaming staging table name.
+STREAMING_TABLE="orders_stream_staging"
+
+# Store the error records table name.
 ERROR_TABLE="error_records"
 
-# Complete BigQuery table identifiers.
-BQ_PROCESSED_TABLE="${PROJECT_ID}:${PROCESSED_DATASET}.${PROCESSED_TABLE}"
-BQ_STREAM_TABLE="${PROJECT_ID}:${RAW_DATASET}.${STREAM_TABLE}"
-BQ_ERROR_TABLE="${PROJECT_ID}:${RAW_DATASET}.${ERROR_TABLE}"
+# Store the fully qualified streaming staging table.
+BQ_STREAM_TABLE="$PROJECT_ID:$RAW_DATASET.$STREAMING_TABLE"
 
-# Row-level security configuration.
+# Store the fully qualified error table.
+BQ_ERROR_TABLE="$PROJECT_ID:$RAW_DATASET.$ERROR_TABLE"
+
+# Store the Pub/Sub topic name.
+TOPIC_NAME="orders-stream-topic"
+
+# Store the Pub/Sub subscription name.
+SUBSCRIPTION_NAME="orders-stream-sub"
+
+# Store the intended RLS policy name.
 RLS_POLICY_NAME="north_region_analyst_policy"
-RLS_REGION="NORTH"
 
-# Use the active Google account as the analyst by default.
-# You can override this variable before running the script.
+# Store the region allowed by the RLS policy.
+ALLOWED_REGION="NORTH"
+
+# Store the Cloud Run service account.
+# Supply this variable when executing the script.
+CLOUD_RUN_SA="${CLOUD_RUN_SA:-}"
+
+# Store the Dataflow worker service account.
+# Supply this variable when executing the script.
+DATAFLOW_SA="${DATAFLOW_SA:-}"
+
+# Store the analyst's Google account email.
+# Supply this variable when executing the script.
 RLS_USER_EMAIL="${RLS_USER_EMAIL:-}"
 
+
+# Display the beginning of the security configuration.
 echo "================================================"
 echo "STARTING IAM AND BIGQUERY SECURITY SETUP"
 echo "================================================"
 
 
 # ============================================================
-# 2. CHECK REQUIRED COMMAND-LINE TOOLS
+# 3. CHECK REQUIRED COMMAND-LINE TOOLS
 # ============================================================
 
-for COMMAND in gcloud bq; do
-    if ! command -v "$COMMAND" >/dev/null 2>&1; then
-        echo "ERROR: Required command not found: $COMMAND"
-        exit 1
-    fi
-done
+# Check whether Google Cloud CLI is installed.
+if ! command -v gcloud >/dev/null 2>&1; then
+
+    echo "ERROR: Google Cloud CLI (gcloud) is not installed."
+    exit 1
+
+fi
+
+# Check whether BigQuery CLI is installed.
+if ! command -v bq >/dev/null 2>&1; then
+
+    echo "ERROR: BigQuery CLI (bq) is not installed."
+    exit 1
+
+fi
 
 echo "Required command-line tools are available."
 
 
 # ============================================================
-# 3. VERIFY GCP AUTHENTICATION
+# 4. CHECK REQUIRED ENVIRONMENT VARIABLES
 # ============================================================
 
-ACTIVE_ACCOUNT=$(gcloud auth list \
+# Check whether the Cloud Run service account is provided.
+if [[ -z "$CLOUD_RUN_SA" ]]; then
+
+    echo "ERROR: CLOUD_RUN_SA is not configured."
+    echo "Provide the Cloud Run service account email."
+    exit 1
+
+fi
+
+# Check whether the Dataflow service account is provided.
+if [[ -z "$DATAFLOW_SA" ]]; then
+
+    echo "ERROR: DATAFLOW_SA is not configured."
+    echo "Provide the Dataflow worker service account email."
+    exit 1
+
+fi
+
+# Check whether the analyst email is provided.
+if [[ -z "$RLS_USER_EMAIL" ]]; then
+
+    echo "ERROR: RLS_USER_EMAIL is not configured."
+    echo "Provide the analyst's Google account email."
+    exit 1
+
+fi
+
+# Basic email-format validation for the analyst.
+if [[ ! "$RLS_USER_EMAIL" =~ ^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$ ]]; then
+
+    echo "ERROR: RLS_USER_EMAIL does not look like a valid email address."
+    exit 1
+
+fi
+
+# Display a message when all variables are provided.
+echo "Required service account and analyst variables are configured."
+
+
+# ============================================================
+# 5. CHECK GCP AUTHENTICATION AND PROJECT ACCESS
+# ============================================================
+
+# Retrieve the currently active authenticated Google account.
+ACTIVE_ACCOUNT="$(gcloud auth list \
     --filter="status:ACTIVE" \
-    --format="value(account)")
+    --format="value(account)")"
 
 if [[ -z "$ACTIVE_ACCOUNT" ]]; then
     echo "ERROR: No active Google account found."
     echo "Run: gcloud auth login"
     exit 1
+
 fi
 
 # Use the active account when no separate analyst is specified.
@@ -164,6 +274,10 @@ ensure_service_account \
 
 echo "Service accounts are available."
 
+# Verify that the raw BigQuery dataset exists.
+bq --project_id="$PROJECT_ID" \
+    --location="$REGION" \
+    show --dataset "$PROJECT_ID:$RAW_DATASET" >/dev/null
 
 # ============================================================
 # 5. VERIFY PUB/SUB RESOURCES
@@ -301,7 +415,7 @@ echo "Dataflow BigQuery table permissions configured."
 # in the project data lake bucket.
 gcloud storage buckets add-iam-policy-binding "gs://$BUCKET_NAME" \
     --member="serviceAccount:$DATAFLOW_SA" \
-    --role="roles/storage.objectAdmin" \
+    --role="roles/storage.objectUser" \
     --project="$PROJECT_ID"
 
 echo "Dataflow Cloud Storage permission configured."

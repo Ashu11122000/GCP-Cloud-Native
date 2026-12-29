@@ -49,7 +49,7 @@ MESSAGE_ENCODING="JSON"
 
 
 # ==========================================================
-# 2. FIND PROJECT DIRECTORY AND SCHEMA FILE
+# 1. FIND PROJECT DIRECTORY
 # ==========================================================
 
 # Locate the directory containing this script.
@@ -63,22 +63,25 @@ SCHEMA_FILE="$PROJECT_ROOT/schemas/order_event.avsc"
 
 
 # ==========================================================
-# 3. STARTING MESSAGE
+# 4. STARTING MESSAGE
 # ==========================================================
 
 echo "=========================================="
 echo "Starting Pub/Sub Schema Registry Setup"
 echo "=========================================="
 
+echo "Project Directory: $PROJECT_ROOT"
 echo "GCP Project: $PROJECT_ID"
 echo "Pub/Sub Topic: $TOPIC_NAME"
 echo "Schema ID: $SCHEMA_ID"
 echo "Schema Type: $SCHEMA_TYPE"
 echo "Message Encoding: $MESSAGE_ENCODING"
 
+echo "=========================================="
+
 
 # ==========================================================
-# 4. CHECK REQUIRED COMMAND-LINE TOOLS
+# 5. CHECK REQUIRED COMMAND-LINE TOOLS
 # ==========================================================
 
 echo "Checking required command-line tools..."
@@ -105,7 +108,37 @@ echo "Required command-line tools are available."
 
 
 # ==========================================================
-# 5. CHECK AVRO SCHEMA FILE
+# 6. CHECK GOOGLE CLOUD AUTHENTICATION
+# ==========================================================
+
+echo "Checking Google Cloud authentication..."
+
+# gcloud auth list = Display authenticated Google Cloud accounts.
+#
+# --filter=status:ACTIVE = Select the active account.
+#
+# --format=value(account) = Display only the account email.
+#
+# If no active account is available, stop the script.
+
+ACTIVE_ACCOUNT="$(gcloud auth list \
+    --filter=status:ACTIVE \
+    --format='value(account)')"
+
+if [[ -z "$ACTIVE_ACCOUNT" ]]; then
+
+    echo "ERROR: No active Google Cloud account found."
+    echo "Authenticate using: gcloud auth login"
+
+    exit 1
+
+fi
+
+echo "Authenticated Google Cloud account: $ACTIVE_ACCOUNT"
+
+
+# ==========================================================
+# 7. CHECK AVRO SCHEMA FILE
 # ==========================================================
 
 echo "Checking Avro schema file..."
@@ -116,7 +149,7 @@ if [[ ! -f "$SCHEMA_FILE" ]]; then
     exit 1
 fi
 
-echo "Avro schema file found."
+echo "Avro schema file found: $SCHEMA_FILE"
 
 
 # ==========================================================
@@ -154,6 +187,8 @@ print("Avro schema JSON syntax is valid.")
 print("Avro record name:", schema["name"])
 print("Number of fields:", len(schema["fields"]))
 ' "$SCHEMA_FILE"
+
+echo "Avro schema validation completed."
 
 
 # ==========================================================
@@ -196,7 +231,8 @@ echo "Authenticated account: $ACTIVE_ACCOUNT"
 echo "Enabling Pub/Sub API..."
 
 gcloud services enable pubsub.googleapis.com \
-    --project="$PROJECT_ID"
+    --project="$PROJECT_ID" \
+    --quiet
 
 echo "Pub/Sub API enabled."
 

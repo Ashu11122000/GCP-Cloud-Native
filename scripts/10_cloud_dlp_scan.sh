@@ -25,7 +25,7 @@
 
 
 # ==========================================================
-# 0. BASH CONFIGURATION
+# 0. BASH CONFIGURATION AND ERROR HANDLING
 # ==========================================================
 
 # Stop on errors, undefined variables, and pipeline failures.
@@ -54,19 +54,23 @@ trap cleanup EXIT
 
 
 # ==========================================================
-# 1. GCP PROJECT CONFIGURATION
+# 3. GCP PROJECT CONFIGURATION
 # ==========================================================
 
-# Google Cloud project ID.
+# PROJECT_ID = Google Cloud project ID.
+
 PROJECT_ID="bigquery-practice-lab"
 
-# Google Cloud region.
+# REGION = Google Cloud region.
+
 REGION="us-central1"
 
-# BigQuery dataset containing curated order records.
+# DATASET_NAME = BigQuery dataset containing curated records.
+
 DATASET_NAME="processed"
 
-# BigQuery table to inspect.
+# TABLE_NAME = BigQuery table to inspect.
+
 TABLE_NAME="orders"
 
 # Column containing customer email information.
@@ -85,7 +89,7 @@ DLP_RLS_POLICY="dlp_service_agent_full_access"
 
 
 # ==========================================================
-# 2. PROJECT DIRECTORY CONFIGURATION
+# 4. TEMPORARY FILE CONFIGURATION
 # ==========================================================
 
 # Find the directory containing this script.
@@ -99,7 +103,7 @@ SCANNER_FILE="$PROJECT_ROOT/src/dlp_scanner.py"
 
 
 # ==========================================================
-# 3. STARTING MESSAGE
+# 6. STARTING MESSAGE
 # ==========================================================
 
 echo
@@ -107,6 +111,7 @@ echo "=================================================="
 echo " STARTING SENSITIVE DATA PROTECTION SCAN"
 echo "=================================================="
 
+echo "Project Directory: $PROJECT_ROOT"
 echo "Project: $PROJECT_ID"
 echo "Region: $REGION"
 echo "Dataset: $DATASET_NAME"
@@ -120,9 +125,29 @@ echo "NOTE: The current Python scanner inspects the"
 echo "entire BigQuery table, not only one column."
 echo
 
+echo "=========================================="
+
 
 # ==========================================================
-# 4. CHECK REQUIRED COMMAND-LINE TOOLS
+# 7. VALIDATE CONFIGURATION
+# ==========================================================
+
+echo "Validating configuration..."
+
+# Check whether MAX_ROWS contains a positive integer.
+
+if [[ ! "$MAX_ROWS" =~ ^[1-9][0-9]*$ ]]; then
+
+    echo "ERROR: MAX_ROWS must be a positive integer."
+    exit 1
+
+fi
+
+echo "Configuration is valid."
+
+
+# ==========================================================
+# 8. CHECK REQUIRED COMMAND-LINE TOOLS
 # ==========================================================
 
 echo "Checking required command-line tools..."
@@ -163,7 +188,35 @@ echo "Required command-line tools are available."
 
 
 # ==========================================================
-# 5. CHECK PYTHON DLP SCANNER
+# 9. CHECK GOOGLE CLOUD AUTHENTICATION
+# ==========================================================
+
+echo "Checking Google Cloud authentication..."
+
+# gcloud auth list = Display authenticated Google Cloud accounts.
+#
+# --filter=status:ACTIVE = Select the active account.
+#
+# --format=value(account) = Display only the account email.
+
+ACTIVE_ACCOUNT="$(gcloud auth list \
+    --filter=status:ACTIVE \
+    --format='value(account)')"
+
+if [[ -z "$ACTIVE_ACCOUNT" ]]; then
+
+    echo "ERROR: No active Google Cloud account found."
+    echo "Run: gcloud auth login"
+
+    exit 1
+
+fi
+
+echo "Authenticated account: $ACTIVE_ACCOUNT"
+
+
+# ==========================================================
+# 10. CHECK PYTHON DLP SCANNER
 # ==========================================================
 
 echo
@@ -172,7 +225,7 @@ echo "Checking Python DLP scanner..."
 if [[ ! -f "$SCANNER_FILE" ]]; then
 
     echo "ERROR: Python DLP scanner was not found."
-    echo "$SCANNER_FILE"
+    echo "Expected location: $SCANNER_FILE"
 
     exit 1
 
@@ -182,7 +235,7 @@ echo "Python DLP scanner found."
 
 
 # ==========================================================
-# 6. CHECK PYTHON DEPENDENCIES
+# 11. CHECK PYTHON DEPENDENCIES
 # ==========================================================
 
 echo
@@ -300,7 +353,7 @@ fi
 
 
 # ==========================================================
-# 10. VERIFY BIGQUERY TABLE
+# 15. VERIFY BIGQUERY TABLE
 # ==========================================================
 
 echo
@@ -322,7 +375,7 @@ echo "BigQuery table exists: $TABLE_REFERENCE"
 
 
 # ==========================================================
-# 11. VERIFY TARGET COLUMN
+# 16. PREPARE TEMPORARY SCHEMA FILE
 # ==========================================================
 
 echo

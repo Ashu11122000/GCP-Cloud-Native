@@ -13,7 +13,7 @@ trap 'status=$?; echo "ERROR: Script failed near line $LINENO (exit code: $statu
 
 
 # ==========================================================
-# 1. GCP CONFIGURATION
+# 1. FIND PROJECT ROOT AND CONFIGURE AUTHENTICATION
 # ==========================================================
 
 PROJECT_ID="bigquery-practice-lab"
@@ -38,13 +38,35 @@ PROCESSED_BQ_ASSET="orders-processed-bq"
 REPORTING_BQ_ASSET="orders-reporting-bq"
 
 
+# ----------------------------------------------------------
+# DATAPLEX ASSET IDS
+# ----------------------------------------------------------
+
+# Store the Dataplex asset ID for the Cloud Storage bucket.
+# This matches the existing project asset naming.
+GCS_ASSET_ID="orders-gcs-lake"
+
+# Store the Dataplex asset ID for the raw BigQuery dataset.
+RAW_BQ_ASSET_ID="orders-raw-bq"
+
+# Store the Dataplex asset ID for the processed BigQuery dataset.
+PROCESSED_BQ_ASSET_ID="orders-processed-bq"
+
+# Store the Dataplex asset ID for the reporting BigQuery dataset.
+REPORTING_BQ_ASSET_ID="orders-reporting-bq"
+
+
 # ==========================================================
-# 2. STARTING MESSAGE
+# 3. STARTING MESSAGE
 # ==========================================================
 
 echo "=========================================="
 echo "STARTING DATAPLEX GOVERNANCE SETUP"
 echo "=========================================="
+
+echo "Project: $PROJECT_ID"
+echo "Region: $REGION"
+echo "Lake: $LAKE_NAME"
 
 
 # ==========================================================
