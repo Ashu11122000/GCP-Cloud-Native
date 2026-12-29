@@ -165,9 +165,7 @@ echo "Checking Google Cloud authentication..."
 # --filter=status:ACTIVE = Select the active account.
 # --format=value(account) = Return only the account email.
 
-ACTIVE_ACCOUNT=$(gcloud auth list 
-    --filter="status:ACTIVE" 
-    --format="value(account)")
+ACTIVE_ACCOUNT=$(gcloud auth list --filter="status:ACTIVE" --format="value(account)")
 
 
 # Check whether an active account exists.
