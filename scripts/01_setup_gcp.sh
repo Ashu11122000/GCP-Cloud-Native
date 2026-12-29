@@ -8,7 +8,7 @@
 # Prepare the Google Cloud project for the data platform.
 #
 # RESPONSIBILITIES:
-# 1. Configure the correct Google Cloud SDK environment.
+# 1. Configure the Google Cloud SDK environment.
 # 2. Verify Google Cloud SDK installation.
 # 3. Verify Google Cloud authentication.
 # 4. Verify access to the selected GCP project.
@@ -33,37 +33,49 @@
 
 
 # ============================================================
-# STEP 1: CONFIGURE GOOGLE CLOUD SDK ENVIRONMENT
+# STEP 1: ENABLE BASH SAFETY SETTINGS
+# ============================================================
+
+# -E = Inherit ERR traps in functions and subshell contexts.
+# -e = Stop when an eligible command fails.
+# -u = Treat unset variables as errors.
+# -o pipefail = Fail a pipeline if any command inside it fails.
+
+set -Eeuo pipefail
+
+
+# Register an error handler.
+#
+# $? = Exit status of the failed command.
+# $LINENO = Line number where the error occurred.
+# $BASH_COMMAND = Command that was executing when the error occurred.
+
+trap 'STATUS=$?; echo "ERROR: Script failed near line $LINENO."; echo "Failed command: $BASH_COMMAND"; exit "$STATUS"' ERR
+
+
+# ============================================================
+# STEP 2: CONFIGURE GOOGLE CLOUD SDK ENVIRONMENT
 # ============================================================
 
 # Windows Google Cloud configuration directory.
 #
-# Windows PowerShell stores your Google Cloud credentials
-# under the Windows user's roaming application directory.
-#
-# WSL Bash uses a different HOME directory.
-#
-# Therefore, explicitly configure Bash to use the existing
-# Windows Google Cloud configuration.
+# WSL uses a different HOME directory from Windows.
+# Reuse the existing Windows Google Cloud configuration
+# when it is accessible.
 
 WINDOWS_GCLOUD_CONFIG="/mnt/c/Users/Ashish/AppData/Roaming/gcloud"
 
-# Check whether the Windows Google Cloud configuration
-# directory is accessible from WSL.
-
 if [[ -d "$WINDOWS_GCLOUD_CONFIG" ]]; then
 
-    # Tell Google Cloud CLI to use the Windows configuration.
+    # Tell gcloud to use the Windows configuration directory.
+
     export CLOUDSDK_CONFIG="$WINDOWS_GCLOUD_CONFIG"
 
     echo "Using Windows Google Cloud configuration."
 
 else
 
-    # If the Windows configuration directory is unavailable,
-    # preserve an explicitly configured CLOUDSDK_CONFIG.
-    #
-    # Otherwise, gcloud will use its default configuration.
+    # Preserve an explicitly configured CLOUDSDK_CONFIG.
 
     if [[ -n "${CLOUDSDK_CONFIG:-}" ]]; then
 
@@ -79,33 +91,22 @@ fi
 
 
 # ============================================================
-# STEP 2: ENABLE SCRIPT SAFETY SETTINGS
-# ============================================================
-
-# Stop the script when a command fails.
-set -e
-
-# Treat unset variables as errors.
-set -u
-
-# Make pipelines fail if any command inside them fails.
-set -o pipefail
-
-# Display an error message if a command fails.
-trap 'echo "ERROR: Script failed near line $LINENO."; echo "Failed command: $BASH_COMMAND"' ERR
-
-
-# ============================================================
 # STEP 3: DEFINE GCP PROJECT CONFIGURATION
 # ============================================================
 
 # Google Cloud project ID.
+
 PROJECT_ID="bigquery-practice-lab"
 
 # Primary Google Cloud deployment region.
+
 REGION="us-central1"
 
-# Display setup information.
+
+# ============================================================
+# STEP 4: DISPLAY STARTING INFORMATION
+# ============================================================
+
 echo ""
 echo "============================================================"
 echo "Starting GCP Cloud-Native Data Platform setup..."
@@ -116,10 +117,13 @@ echo "Region:     $REGION"
 
 
 # ============================================================
-# STEP 4: VERIFY GOOGLE CLOUD SDK INSTALLATION
+# STEP 5: VERIFY REQUIRED COMMANDS
 # ============================================================
 
-# Check whether the gcloud command exists.
+# command -v checks whether a command is available.
+# >/dev/null hides normal output.
+# 2>&1 hides error output.
+
 if ! command -v gcloud >/dev/null 2>&1; then
 
     echo "ERROR: Google Cloud CLI (gcloud) is not installed."
@@ -129,7 +133,20 @@ if ! command -v gcloud >/dev/null 2>&1; then
 
 fi
 
-# Display the installed Google Cloud SDK version.
+
+if ! command -v grep >/dev/null 2>&1; then
+
+    echo "ERROR: grep command was not found."
+
+    exit 1
+
+fi
+
+
+# ============================================================
+# STEP 6: DISPLAY GOOGLE CLOUD SDK VERSION
+# ============================================================
+
 echo ""
 echo "Google Cloud SDK version:"
 
@@ -137,34 +154,38 @@ gcloud --version
 
 
 # ============================================================
-# STEP 5: VERIFY GOOGLE CLOUD AUTHENTICATION
+# STEP 7: VERIFY GOOGLE CLOUD AUTHENTICATION
 # ============================================================
 
-# Retrieve the account configured in the active gcloud
-# configuration.
+echo ""
+echo "Checking Google Cloud authentication..."
 
-ACTIVE_ACCOUNT=$(gcloud config get-value account 2>/dev/null)
-
-# Check whether an account is configured.
+# Retrieve the currently active authenticated account.
 #
-# -z checks whether a string is empty.
-# "(unset)" indicates that no account is configured.
+# --filter=status:ACTIVE = Select the active account.
+# --format=value(account) = Return only the account email.
 
-if [[ -z "$ACTIVE_ACCOUNT" || "$ACTIVE_ACCOUNT" == "(unset)" ]]; then
+ACTIVE_ACCOUNT=$(gcloud auth list 
+    --filter="status:ACTIVE" 
+    --format="value(account)")
 
-    echo "ERROR: No Google Cloud account is configured."
+
+# Check whether an active account exists.
+
+if [[ -z "$ACTIVE_ACCOUNT" ]]; then
+
+    echo "ERROR: No active Google Cloud account found."
     echo "Run: gcloud auth login"
 
     exit 1
 
 fi
 
-# Verify that the configured account has usable credentials.
+
+# Verify that the account has usable credentials.
 #
-# This command attempts to generate an access token.
-#
-# The token output is redirected because access tokens
-# are sensitive credentials and must not be displayed.
+# print-access-token generates an access token.
+# The output is hidden because access tokens are sensitive.
 
 if ! gcloud auth print-access-token >/dev/null 2>&1; then
 
@@ -175,58 +196,65 @@ if ! gcloud auth print-access-token >/dev/null 2>&1; then
 
 fi
 
-# Display the authenticated account without exposing
-# any access token.
 
-echo ""
 echo "Google Cloud authentication verified."
 echo "Authenticated account: $ACTIVE_ACCOUNT"
 
 
 # ============================================================
-# STEP 6: VERIFY GCP PROJECT ACCESS
+# STEP 8: VERIFY GCP PROJECT ACCESS
 # ============================================================
 
-# Check whether the authenticated account can access
-# the specified Google Cloud project.
+echo ""
+echo "Checking access to GCP project..."
 
-gcloud projects describe "$PROJECT_ID" \
-    --project="$PROJECT_ID" \
+# projects describe retrieves information about the project.
+#
+# If this command succeeds, the authenticated account
+# can access the specified project.
+
+gcloud projects describe "$PROJECT_ID" 
+    --project="$PROJECT_ID" 
     >/dev/null
 
-echo ""
+
 echo "GCP project access verified."
 
 
 # ============================================================
-# STEP 7: CONFIGURE ACTIVE GCP PROJECT
+# STEP 9: CONFIGURE ACTIVE GCP PROJECT
 # ============================================================
 
-# Set the selected project as the active project
-# in the current gcloud configuration.
+echo ""
+echo "Configuring active GCP project..."
+
+# Set the selected project in the active gcloud configuration.
 
 gcloud config set project "$PROJECT_ID"
 
 
 # ============================================================
-# STEP 8: CONFIGURE DEFAULT GCP REGIONS
+# STEP 10: CONFIGURE DEFAULT GCP REGIONS
 # ============================================================
+
+echo ""
+echo "Configuring default GCP regions..."
 
 # Configure the default Compute Engine region.
 
 gcloud config set compute/region "$REGION"
 
-# Configure the default Cloud Run deployment region.
+
+# Configure the default Cloud Run region.
 
 gcloud config set run/region "$REGION"
 
 
 # ============================================================
-# STEP 9: DEFINE REQUIRED GOOGLE CLOUD APIS
+# STEP 11: DEFINE REQUIRED GOOGLE CLOUD APIS
 # ============================================================
 
-# These APIs are required by different components
-# of the Cloud-Native Data Platform.
+# These APIs support different components of the platform.
 
 REQUIRED_APIS=(
 
@@ -279,7 +307,7 @@ REQUIRED_APIS=(
 
 
 # ============================================================
-# STEP 10: ENABLE REQUIRED GOOGLE CLOUD APIS
+# STEP 12: ENABLE REQUIRED GOOGLE CLOUD APIS
 # ============================================================
 
 echo ""
@@ -287,26 +315,24 @@ echo "============================================================"
 echo "Enabling required Google Cloud APIs..."
 echo "============================================================"
 
-# Enable all APIs in the selected GCP project.
-#
 # "${REQUIRED_APIS[@]}" passes each API as a separate argument.
 #
-# --project selects the target GCP project.
+# --project = Specify the target Google Cloud project.
+# --quiet = Avoid interactive confirmation prompts.
 #
-# --quiet prevents interactive confirmation prompts.
-#
-# Already-enabled APIs do not need to be enabled again.
+# APIs that are already enabled do not need to be enabled again.
 
-gcloud services enable "${REQUIRED_APIS[@]}" \
-    --project="$PROJECT_ID" \
+gcloud services enable "${REQUIRED_APIS[@]}" 
+    --project="$PROJECT_ID" 
     --quiet
+
 
 echo ""
 echo "API enablement command completed successfully."
 
 
 # ============================================================
-# STEP 11: VERIFY ENABLED GOOGLE CLOUD APIS
+# STEP 13: VERIFY ENABLED GOOGLE CLOUD APIS
 # ============================================================
 
 echo ""
@@ -314,25 +340,34 @@ echo "============================================================"
 echo "Verifying required Google Cloud APIs..."
 echo "============================================================"
 
-# Retrieve all APIs currently enabled in the project.
+
+# Retrieve the APIs currently enabled in the project.
+#
+# --enabled = List enabled APIs.
+# --format=value(config.name) = Return only API service names.
 
 ENABLED_APIS=$(
-    gcloud services list \
-        --enabled \
-        --project="$PROJECT_ID" \
+    gcloud services list 
+        --enabled 
+        --project="$PROJECT_ID" 
         --format="value(config.name)"
 )
 
-# Initialize the API verification counter.
+
+# Initialize the missing API counter.
+
 FAILED_APIS=0
+
 
 # Check every required API individually.
 
 for API in "${REQUIRED_APIS[@]}"; do
 
-    # grep -F searches for a fixed string.
-    # -x requires the entire line to match.
-    # -q suppresses normal output.
+    # grep -F = Search for a fixed string.
+    # -x = Require the entire line to match.
+    # -q = Suppress normal output.
+    #
+    # Here-string <<< supplies ENABLED_APIS as input.
 
     if grep -Fxq "$API" <<< "$ENABLED_APIS"; then
 
@@ -350,7 +385,7 @@ done
 
 
 # ============================================================
-# STEP 12: VERIFY ACTIVE GCP CONFIGURATION
+# STEP 14: VERIFY ACTIVE GCP CONFIGURATION
 # ============================================================
 
 echo ""
@@ -358,20 +393,23 @@ echo "============================================================"
 echo "Verifying GCP configuration..."
 echo "============================================================"
 
+
 # Retrieve the currently configured project.
 
 CURRENT_PROJECT=$(gcloud config get-value project 2>/dev/null)
 
+
 # Retrieve the configured Compute Engine region.
 
 CURRENT_COMPUTE_REGION=$(gcloud config get-value compute/region 2>/dev/null)
+
 
 # Retrieve the configured Cloud Run region.
 
 CURRENT_RUN_REGION=$(gcloud config get-value run/region 2>/dev/null)
 
 
-# Verify the project configuration.
+# Verify the active project.
 
 if [[ "$CURRENT_PROJECT" != "$PROJECT_ID" ]]; then
 
@@ -383,35 +421,42 @@ if [[ "$CURRENT_PROJECT" != "$PROJECT_ID" ]]; then
 
 fi
 
+
 # Verify the Compute Engine region.
 
 if [[ "$CURRENT_COMPUTE_REGION" != "$REGION" ]]; then
 
     echo "ERROR: Compute Engine region configuration is incorrect."
+    echo "Expected: $REGION"
+    echo "Actual:   $CURRENT_COMPUTE_REGION"
 
     exit 1
 
 fi
+
 
 # Verify the Cloud Run region.
 
 if [[ "$CURRENT_RUN_REGION" != "$REGION" ]]; then
 
     echo "ERROR: Cloud Run region configuration is incorrect."
+    echo "Expected: $REGION"
+    echo "Actual:   $CURRENT_RUN_REGION"
 
     exit 1
 
 fi
 
-# Display verified configuration.
 
-echo "Active project:       $CURRENT_PROJECT"
-echo "Compute region:       $CURRENT_COMPUTE_REGION"
-echo "Cloud Run region:     $CURRENT_RUN_REGION"
+# Display the verified configuration.
+
+echo "Active project:   $CURRENT_PROJECT"
+echo "Compute region:   $CURRENT_COMPUTE_REGION"
+echo "Cloud Run region: $CURRENT_RUN_REGION"
 
 
 # ============================================================
-# STEP 13: DISPLAY FINAL SETUP RESULT
+# STEP 15: DISPLAY FINAL SETUP RESULT
 # ============================================================
 
 if [[ "$FAILED_APIS" -eq 0 ]]; then
@@ -424,7 +469,8 @@ if [[ "$FAILED_APIS" -eq 0 ]]; then
     echo "Project ID: $PROJECT_ID"
     echo "Region:     $REGION"
     echo "Account:    $ACTIVE_ACCOUNT"
-    echo "APIs:       All 15 required APIs enabled and verified."
+
+    echo "APIs: All ${#REQUIRED_APIS[@]} required APIs enabled and verified."
 
     echo ""
     echo "The GCP environment is ready for the next setup stage."
