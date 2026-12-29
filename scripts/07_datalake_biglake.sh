@@ -8,6 +8,16 @@
 #
 # BigLake allows BigQuery to query files directly from GCS
 # without copying those files into native BigQuery tables.
+#
+# This script:
+# 1. Configures GCP authentication.
+# 2. Checks the required GCP resources.
+# 3. Enables the required Google Cloud APIs.
+# 4. Creates a BigQuery Cloud Resource Connection.
+# 5. Retrieves the connection service account.
+# 6. Grants the connection service account GCS read access.
+# 7. Creates BigLake Parquet and Avro external tables.
+# 8. Verifies and tests both tables.
 # ==========================================================
 
 
@@ -15,190 +25,235 @@
 # 0. BASH CONFIGURATION AND ERROR HANDLING
 # ==========================================================
 
-#!/bin/bash
-# #! = Shebang symbol.
-# /bin/bash = Bash interpreter location.
-# It tells the operating system to execute this script using Bash.
+# Stop when an eligible command fails.
+# -E = Inherit ERR traps in functions and subshells.
+# -e = Exit when an eligible command fails.
+# -u = Treat undefined variables as errors.
+# -o pipefail = Fail a pipeline if any command in it fails.
+set -Eeuo pipefail
 
-set -e
-# set = Configure Bash execution behavior.
-# -e = Stop the script when an eligible command fails.
-# Purpose: Prevent the script from continuing after an important error.
-
-trap 'echo "ERROR: BigLake setup failed near line $LINENO. Check the command above."' ERR
-# trap = Register an action for a particular event.
-# echo = Display a message in the terminal.
-# $LINENO = Bash variable containing the current line number.
-# ERR = Error event.
-# Purpose: Display an error message when an eligible command fails.
+# Display the line number and failed command when an error occurs.
+trap 'echo "ERROR: BigLake setup failed near line $LINENO. Command: $BASH_COMMAND"' ERR
 
 
 # ==========================================================
-# 1. GCP PROJECT CONFIGURATION
+# 1. FIND PROJECT ROOT AND CONFIGURE GCP AUTHENTICATION
 # ==========================================================
 
-# PROJECT_ID = Variable containing your GCP project ID.
+# Find the directory containing this script.
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+# Move one directory above scripts/ to find the project root.
+PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
+# Change the current working directory to the project root.
+cd "$PROJECT_ROOT"
+
+# Define the Windows Google Cloud configuration directory.
+WINDOWS_GCLOUD_CONFIG="/mnt/c/Users/Ashish/AppData/Roaming/gcloud"
+
+# Check whether the Windows Google Cloud configuration exists.
+if [[ -d "$WINDOWS_GCLOUD_CONFIG" ]]; then
+
+    # Use the existing Windows Google Cloud authentication.
+    export CLOUDSDK_CONFIG="$WINDOWS_GCLOUD_CONFIG"
+
+    echo "Using Windows Google Cloud authentication."
+
+else
+
+    # Use the default Google Cloud configuration.
+    echo "Using the default Google Cloud authentication."
+
+fi
+
+
+# ==========================================================
+# 2. GCP PROJECT CONFIGURATION
+# ==========================================================
+
+# Store the Google Cloud project ID.
 PROJECT_ID="bigquery-practice-lab"
 
-# REGION = Region used by your GCP resources.
+# Store the GCP region.
 REGION="us-central1"
 
-# BUCKET_NAME = Existing Cloud Storage bucket name.
+# Store the existing Cloud Storage bucket name.
 BUCKET_NAME="bigquery-practice-lab-data-lake"
 
-# GCS_URI = Complete address of the Cloud Storage bucket.
-# gs:// = Cloud Storage URI prefix.
+# Store the complete Cloud Storage bucket URI.
 GCS_URI="gs://$BUCKET_NAME"
 
 
 # ==========================================================
-# 2. BIGQUERY CONFIGURATION
+# 3. BIGQUERY CONFIGURATION
 # ==========================================================
 
-# RAW_DATASET = Existing BigQuery dataset.
-# The BigLake external tables will be created inside this dataset.
+# Store the existing BigQuery raw dataset name.
 RAW_DATASET="raw"
 
-# CONNECTION_ID = Name of the BigQuery Cloud Resource Connection.
-# This connection provides access to the GCS files.
+# Store the BigQuery Cloud Resource Connection ID.
 CONNECTION_ID="orders-biglake-connection"
 
-# CONNECTION_FULL_NAME = Complete connection identifier.
+# Store the complete connection identifier.
 # Format: PROJECT_ID.REGION.CONNECTION_ID
 CONNECTION_FULL_NAME="$PROJECT_ID.$REGION.$CONNECTION_ID"
 
-# PARQUET_TABLE = Name of the BigLake Parquet external table.
+# Store the BigLake Parquet external table name.
 PARQUET_TABLE="bl_orders_parquet"
 
-# AVRO_TABLE = Name of the BigLake Avro external table.
+# Store the BigLake Avro external table name.
 AVRO_TABLE="bl_orders_avro"
 
 
 # ==========================================================
-# 3. CLOUD STORAGE FILE CONFIGURATION
+# 4. CLOUD STORAGE FILE CONFIGURATION
 # ==========================================================
 
-# PARQUET_URI = Complete path to the existing Parquet file.
-# ASSUMPTION: The file is stored directly in the bucket root.
-PARQUET_URI="$GCS_URI/orders_batch.parquet"
+# Store the Parquet object name.
+#
+# Default assumption:
+# The file is stored directly in the bucket root.
+#
+# If the file is inside a folder, change this value.
+# Example: batch/orders_batch.parquet
+PARQUET_OBJECT="${PARQUET_OBJECT:-orders_batch.parquet}"
 
-# AVRO_URI = Complete path to the existing Avro file.
-# ASSUMPTION: The file is stored directly in the bucket root.
-AVRO_URI="$GCS_URI/orders_batch.avro"
+# Store the Avro object name.
+#
+# Default assumption:
+# The file is stored directly in the bucket root.
+#
+# If the file is inside a folder, change this value.
+# Example: batch/orders_batch.avro
+AVRO_OBJECT="${AVRO_OBJECT:-orders_batch.avro}"
+
+# Construct the complete Parquet file URI.
+PARQUET_URI="$GCS_URI/$PARQUET_OBJECT"
+
+# Construct the complete Avro file URI.
+AVRO_URI="$GCS_URI/$AVRO_OBJECT"
 
 
 # ==========================================================
-# 4. STARTING MESSAGE
+# 5. STARTING MESSAGE
 # ==========================================================
 
 echo "=========================================="
 echo "Starting BigLake Integration Setup"
 echo "=========================================="
 
-# Display the project and region being used.
+# Display project configuration.
 echo "GCP Project: $PROJECT_ID"
 echo "GCP Region: $REGION"
 echo "GCS Bucket: $GCS_URI"
 
+# Display source file locations.
+echo "Parquet file: $PARQUET_URI"
+echo "Avro file: $AVRO_URI"
+
 
 # ==========================================================
-# 5. CHECK REQUIRED COMMAND-LINE TOOLS
+# 6. CHECK REQUIRED COMMAND-LINE TOOLS
 # ==========================================================
 
 echo "Checking required command-line tools..."
 
-# command -v = Check whether a command is available.
-# ! = Reverse the command's success/failure result.
-# >/dev/null = Hide normal output.
-# 2>&1 = Hide error output too.
-#
-# If gcloud is unavailable, stop the script with an error.
+# Check whether Google Cloud CLI is installed.
 if ! command -v gcloud >/dev/null 2>&1; then
 
-    echo "ERROR: Google Cloud CLI is not installed or accessible."
+    echo "ERROR: Google Cloud CLI (gcloud) is not installed."
     exit 1
 
 fi
 
-# Check whether the BigQuery command-line tool is available.
+# Check whether BigQuery CLI is installed.
 if ! command -v bq >/dev/null 2>&1; then
 
-    echo "ERROR: BigQuery CLI (bq) is not installed or accessible."
+    echo "ERROR: BigQuery CLI (bq) is not installed."
     exit 1
 
 fi
 
-# Check whether Python is available.
-# Python is used to extract the BigQuery connection service account.
+# Check whether Python is installed.
+# Python will extract the service account from connection JSON.
 if ! command -v python >/dev/null 2>&1; then
 
-    echo "ERROR: Python is required to read the connection details."
+    echo "ERROR: Python is required to read connection details."
     exit 1
 
 fi
 
+# Display a message when all required tools are available.
 echo "Required command-line tools are available."
 
 
 # ==========================================================
-# 6. SET ACTIVE GCP PROJECT
+# 7. CHECK GCP AUTHENTICATION AND PROJECT ACCESS
 # ==========================================================
 
-echo "Setting active GCP project..."
+echo "Checking GCP authentication..."
 
-# gcloud = Google Cloud command-line tool.
-# config = Access gcloud configuration.
-# set = Set a configuration value.
-# project = Select the active GCP project.
-# "$PROJECT_ID" = Read the project ID stored in the variable.
-gcloud config set project "$PROJECT_ID"
+# Retrieve the active authenticated Google account.
+ACTIVE_ACCOUNT="$(gcloud auth list \
+    --filter="status:ACTIVE" \
+    --format="value(account)")"
+
+# Check whether an active account exists.
+if [[ -z "$ACTIVE_ACCOUNT" ]]; then
+
+    echo "ERROR: No active GCP account found."
+    echo "Run: gcloud auth login"
+    exit 1
+
+fi
+
+# Verify that the account can access the GCP project.
+gcloud projects describe "$PROJECT_ID" >/dev/null
+
+# Set the active GCP project.
+gcloud config set project "$PROJECT_ID" >/dev/null
+
+# Set the default Compute Engine region.
+gcloud config set compute/region "$REGION" >/dev/null
+
+# Display the authenticated account.
+echo "Authenticated account: $ACTIVE_ACCOUNT"
+echo "Active GCP project: $PROJECT_ID"
 
 
 # ==========================================================
-# 7. ENABLE REQUIRED GOOGLE CLOUD APIS
+# 8. ENABLE REQUIRED GOOGLE CLOUD APIS
 # ==========================================================
 
 echo "Enabling required Google Cloud APIs..."
 
-# services enable = Enable Google Cloud APIs.
+# Enable the BigQuery API.
+# This API allows BigQuery tables and queries to be managed.
 #
-# bigquery.googleapis.com
-# = BigQuery API for creating and querying BigQuery tables.
+# Enable the BigQuery Connection API.
+# This API allows Cloud Resource Connections to be created.
 #
-# bigqueryconnection.googleapis.com
-# = BigQuery Connection API for creating Cloud Resource Connections.
-#
-# storage.googleapis.com
-# = Cloud Storage API for accessing bucket resources.
-#
-# --project = Specify the GCP project.
-#
-# Enabling an API does not itself create a billable BigLake table.
+# Enable the Cloud Storage API.
+# This API allows access to GCS buckets and objects.
 gcloud services enable \
     bigquery.googleapis.com \
     bigqueryconnection.googleapis.com \
     storage.googleapis.com \
     --project="$PROJECT_ID"
 
+echo "Required Google Cloud APIs are enabled."
+
 
 # ==========================================================
-# 8. CHECK EXISTING BIGQUERY DATASET
+# 9. CHECK EXISTING BIGQUERY DATASET
 # ==========================================================
 
 echo "Checking BigQuery raw dataset..."
 
-# bq = BigQuery command-line tool.
-# show = Display details of an existing BigQuery resource.
-# "$PROJECT_ID:$RAW_DATASET" = Project and dataset identifier.
-#
-# >/dev/null = Hide normal output.
-# 2>&1 = Hide error output.
-#
-# If the dataset exists, continue.
-# Otherwise, display an error and stop the script.
-
-if ! bq show "$PROJECT_ID:$RAW_DATASET" \
-    > /dev/null 2>&1; then
+# Verify that the raw dataset exists.
+if ! bq --project_id="$PROJECT_ID" \
+    show --dataset "$PROJECT_ID:$RAW_DATASET" >/dev/null 2>&1; then
 
     echo "ERROR: BigQuery dataset '$RAW_DATASET' does not exist."
     echo "Create the raw dataset before running this script."
@@ -211,24 +266,109 @@ echo "BigQuery raw dataset exists."
 
 
 # ==========================================================
-# 9. CHECK EXISTING GCS PARQUET FILE
+# 10. CHECK CLOUD STORAGE BUCKET
+# ==========================================================
+
+echo "Checking Cloud Storage bucket..."
+
+# Verify that the Cloud Storage bucket exists.
+if ! gcloud storage buckets describe "$GCS_URI" \
+    --project="$PROJECT_ID" >/dev/null 2>&1; then
+
+    echo "ERROR: Cloud Storage bucket does not exist."
+    echo "$GCS_URI"
+
+    exit 1
+
+fi
+
+echo "Cloud Storage bucket exists."
+
+
+# ==========================================================
+# 11. VERIFY BIGQUERY DATASET AND GCS BUCKET LOCATIONS
+# ==========================================================
+
+echo "Checking BigQuery dataset and GCS bucket locations..."
+
+# Retrieve the Cloud Storage bucket location.
+BUCKET_LOCATION="$(gcloud storage buckets describe "$GCS_URI" \
+    --project="$PROJECT_ID" \
+    --format="value(location)")"
+
+# Retrieve the BigQuery dataset location.
+#
+# bq show --format=prettyjson returns dataset metadata.
+# Python extracts the location property from the JSON.
+DATASET_LOCATION="$(bq --project_id="$PROJECT_ID" \
+    show --format=prettyjson "$PROJECT_ID:$RAW_DATASET" |
+    python -c '
+import json
+import sys
+
+data = json.load(sys.stdin)
+print(data.get("location", ""))
+')"
+
+# Convert both location values to uppercase for comparison.
+BUCKET_LOCATION_NORMALIZED="${BUCKET_LOCATION^^}"
+DATASET_LOCATION_NORMALIZED="${DATASET_LOCATION^^}"
+
+# Display both locations.
+echo "GCS bucket location: $BUCKET_LOCATION"
+echo "BigQuery dataset location: $DATASET_LOCATION"
+
+# Check whether location information was retrieved.
+if [[ -z "$BUCKET_LOCATION" || -z "$DATASET_LOCATION" ]]; then
+
+    echo "ERROR: Could not determine the bucket or dataset location."
+    exit 1
+
+fi
+
+# BigLake requires the GCS bucket and BigQuery dataset
+# to be in the same location.
+if [[ "$BUCKET_LOCATION_NORMALIZED" != "$DATASET_LOCATION_NORMALIZED" ]]; then
+
+    echo "ERROR: GCS bucket and BigQuery dataset locations do not match."
+    echo "Bucket location: $BUCKET_LOCATION"
+    echo "Dataset location: $DATASET_LOCATION"
+
+    echo "Use a BigQuery dataset in the same location as the bucket."
+
+    exit 1
+
+fi
+
+# The connection must also use the same location.
+if [[ "$DATASET_LOCATION_NORMALIZED" != "${REGION^^}" ]]; then
+
+    echo "ERROR: BigQuery dataset location does not match the configured connection region."
+    echo "Dataset location: $DATASET_LOCATION"
+    echo "Connection region: $REGION"
+
+    echo "Update REGION to match the dataset and bucket location."
+
+    exit 1
+
+fi
+
+echo "BigQuery dataset and GCS bucket locations match."
+
+
+# ==========================================================
+# 12. CHECK EXISTING GCS PARQUET FILE
 # ==========================================================
 
 echo "Checking Parquet file in Cloud Storage..."
 
-# gcloud storage ls = List or check a Cloud Storage object.
-# "$PARQUET_URI" = Complete path to the Parquet file.
-#
-# If the file exists, continue.
-# If the file does not exist, stop the script.
-
-if ! gcloud storage ls "$PARQUET_URI" \
-    > /dev/null 2>&1; then
+# Check whether the Parquet object exists.
+if ! gcloud storage ls "$PARQUET_URI" >/dev/null 2>&1; then
 
     echo "ERROR: Parquet file not found:"
     echo "$PARQUET_URI"
 
-    echo "Check the bucket and file location."
+    echo "Check the bucket and object path."
 
     exit 1
 
@@ -238,19 +378,18 @@ echo "Parquet file found."
 
 
 # ==========================================================
-# 10. CHECK EXISTING GCS AVRO FILE
+# 13. CHECK EXISTING GCS AVRO FILE
 # ==========================================================
 
 echo "Checking Avro file in Cloud Storage..."
 
-# Check whether the Avro object exists in the bucket.
-if ! gcloud storage ls "$AVRO_URI" \
-    > /dev/null 2>&1; then
+# Check whether the Avro object exists.
+if ! gcloud storage ls "$AVRO_URI" >/dev/null 2>&1; then
 
     echo "ERROR: Avro file not found:"
     echo "$AVRO_URI"
 
-    echo "Check the bucket and file location."
+    echo "Check the bucket and object path."
 
     exit 1
 
@@ -260,32 +399,28 @@ echo "Avro file found."
 
 
 # ==========================================================
-# 11. CREATE BIGQUERY CLOUD RESOURCE CONNECTION
+# 14. CREATE BIGQUERY CLOUD RESOURCE CONNECTION
 # ==========================================================
 
 echo "Checking BigQuery Cloud Resource Connection..."
 
-# bq show --connection = Check whether a connection exists.
-# "$CONNECTION_FULL_NAME" = Complete connection identifier.
-#
-# If the connection does not exist, create it.
-
-if ! bq show --connection "$CONNECTION_FULL_NAME" \
-    > /dev/null 2>&1; then
+# Check whether the connection already exists.
+if ! bq show \
+    --connection \
+    "$CONNECTION_FULL_NAME" >/dev/null 2>&1; then
 
     echo "Creating BigQuery Cloud Resource Connection..."
 
-    # bq mk = Create a BigQuery resource.
-    # --connection = Create a connection resource.
-    # --location = Region where the connection will exist.
-    # --project_id = GCP project that owns the connection.
-    # --connection_type=CLOUD_RESOURCE
-    # = Create a Cloud Resource Connection.
-    # "$CONNECTION_ID" = Name of the connection.
+    # Create a Cloud Resource Connection.
     #
-    # Google Cloud automatically creates a service account
-    # associated with this connection.
-
+    # --connection = Create a connection resource.
+    # --location = Region of the connection.
+    # --project_id = GCP project owning the connection.
+    # --connection_type=CLOUD_RESOURCE = Use a Cloud Resource Connection.
+    # CONNECTION_ID = Name of the new connection.
+    #
+    # Google Cloud automatically generates a service account
+    # for this connection.
     bq mk --connection \
         --location="$REGION" \
         --project_id="$PROJECT_ID" \
@@ -298,42 +433,27 @@ else
 
 fi
 
+echo "BigQuery connection is available."
+
 
 # ==========================================================
-# 12. RETRIEVE BIGQUERY CONNECTION SERVICE ACCOUNT
+# 15. RETRIEVE BIGQUERY CONNECTION SERVICE ACCOUNT
 # ==========================================================
 
 echo "Retrieving BigQuery connection service account..."
 
-# A Cloud Resource Connection has its own automatically
-# generated Google-managed service account.
-#
-# This account will access the GCS bucket on behalf of BigQuery.
-#
-# CONNECTION_DETAILS = Variable storing the connection details.
-#
-# bq show = Display connection information.
-# --connection = Identify the resource as a connection.
-# --format=prettyjson = Return information in readable JSON.
-# "$CONNECTION_FULL_NAME" = Complete connection identifier.
-
-CONNECTION_DETAILS=$(bq show \
+# Retrieve the connection details in JSON format.
+CONNECTION_DETAILS="$(bq show \
     --connection \
     --format=prettyjson \
-    "$CONNECTION_FULL_NAME")
+    "$CONNECTION_FULL_NAME")"
 
-
-# Extract the service account email from the JSON response.
+# Extract the automatically generated service account.
 #
-# python -c = Execute Python code directly from the terminal.
-# json = Python module for reading JSON.
-# sys.stdin = Read the JSON supplied through the pipe.
-# json.load = Convert JSON text into a Python dictionary.
-#
-# The properties object can contain the serviceAccountId.
-# The fallback also checks the cloudResource structure.
-
-CONNECTION_SERVICE_ACCOUNT=$(echo "$CONNECTION_DETAILS" | python -c '
+# The serviceAccountId is stored inside the connection properties.
+# Python parses the JSON and prints the service account email.
+CONNECTION_SERVICE_ACCOUNT="$(printf '%s' "$CONNECTION_DETAILS" |
+    python -c '
 import json
 import sys
 
@@ -344,106 +464,88 @@ properties = data.get("properties", {})
 if isinstance(properties, str):
     properties = json.loads(properties)
 
-service_account = (
-    properties.get("serviceAccountId")
-    or properties.get("cloudResource", {}).get("serviceAccountId")
-)
+service_account = properties.get("serviceAccountId")
 
 if not service_account:
-    raise SystemExit("ERROR: Connection service account was not found.")
+    raise SystemExit(
+        "ERROR: Connection service account was not found."
+    )
 
 print(service_account)
-')
+')"
 
-# Check whether the service account was successfully retrieved.
-if [ -z "$CONNECTION_SERVICE_ACCOUNT" ]; then
+# Verify that the service account was retrieved.
+if [[ -z "$CONNECTION_SERVICE_ACCOUNT" ]]; then
 
     echo "ERROR: BigQuery connection service account is empty."
     exit 1
 
 fi
 
-# Display the generated service account.
+# Display the connection service account.
 echo "BigQuery Connection Service Account:"
 echo "$CONNECTION_SERVICE_ACCOUNT"
 
 
 # ==========================================================
-# 13. GRANT CLOUD STORAGE ACCESS TO CONNECTION SERVICE ACCOUNT
+# 16. GRANT CLOUD STORAGE READ PERMISSION
 # ==========================================================
 
 echo "Granting Cloud Storage read permissions..."
 
-# The BigQuery connection service account needs permission
-# to read objects from the Cloud Storage bucket.
+# Grant the BigQuery connection service account permission
+# to list and read objects from the GCS bucket.
 #
-# gcloud storage buckets add-iam-policy-binding
-# = Add an IAM permission binding to the bucket.
+# roles/storage.objectViewer:
+# Allows reading and listing bucket objects.
+# Does not grant object creation or deletion permissions.
 #
-# "$GCS_URI" = Bucket receiving the permission.
-#
-# --member = Identity receiving the permission.
-# serviceAccount: = Identifies the member as a service account.
-# "$CONNECTION_SERVICE_ACCOUNT" = Generated connection account.
-#
-# --role=roles/storage.objectViewer
-# = Grants permission to list and read bucket objects.
-#
-# This does not grant permission to delete bucket objects.
-
+# This is the identity BigQuery uses to access the files
+# when querying the BigLake external tables.
 gcloud storage buckets add-iam-policy-binding "$GCS_URI" \
     --member="serviceAccount:$CONNECTION_SERVICE_ACCOUNT" \
-    --role="roles/storage.objectViewer"
+    --role="roles/storage.objectViewer" \
+    --project="$PROJECT_ID"
 
-echo "Cloud Storage read permission granted."
+echo "Cloud Storage read permission configured."
 
 
 # ==========================================================
-# 14. WAIT FOR IAM PERMISSION PROPAGATION
+# 17. WAIT FOR IAM PERMISSION PROPAGATION
 # ==========================================================
 
 echo "Waiting for IAM permission propagation..."
 
-# sleep = Pause script execution.
-# 30 = Wait for 30 seconds.
+# Wait for 30 seconds.
 #
-# IAM changes may take time to become effective.
-# This short wait reduces immediate permission-related failures.
+# IAM changes can take some time to become effective.
+# This wait reduces the chance of an immediate permission error.
 #
 # It does not guarantee that propagation is complete.
-
 sleep 30
 
 echo "Continuing BigLake setup..."
 
 
 # ==========================================================
-# 15. CREATE BIGLAKE PARQUET EXTERNAL TABLE
+# 18. CREATE BIGLAKE PARQUET EXTERNAL TABLE
 # ==========================================================
 
 echo "Creating BigLake Parquet external table..."
 
-# PARQUET_SQL = Variable containing the BigQuery SQL statement.
+# Store the SQL statement for creating the Parquet external table.
 #
-# CREATE OR REPLACE EXTERNAL TABLE
-# = Create an external table or replace its existing definition.
+# CREATE OR REPLACE EXTERNAL TABLE:
+# Creates the table or replaces its existing definition.
 #
-# `PROJECT.DATASET.TABLE`
-# = Fully qualified BigQuery table identifier.
+# WITH CONNECTION:
+# Identifies the Cloud Resource Connection used to access GCS.
 #
-# WITH CONNECTION
-# = Specify which Cloud Resource Connection accesses GCS.
+# format = 'PARQUET':
+# Identifies the source file format.
 #
-# OPTIONS:
-# format = 'PARQUET'
-# = Tell BigQuery that the source file uses Parquet format.
-#
-# uris = ['GCS FILE PATH']
-# = Specify where the external data is stored.
-#
-# The table references the GCS file.
-# It does not copy the file into BigQuery storage.
-
+# uris:
+# Specifies the location of the Parquet file in GCS.
 PARQUET_SQL="
 CREATE OR REPLACE EXTERNAL TABLE
 \`$PROJECT_ID.$RAW_DATASET.$PARQUET_TABLE\`
@@ -457,12 +559,7 @@ OPTIONS (
 );
 "
 
-# bq query = Execute a BigQuery SQL statement.
-# --project_id = Specify the GCP project.
-# --location = Specify the query execution location.
-# --use_legacy_sql=false = Use GoogleSQL instead of Legacy SQL.
-# "$PARQUET_SQL" = SQL statement stored in the variable.
-
+# Execute the BigQuery SQL statement.
 bq query \
     --project_id="$PROJECT_ID" \
     --location="$REGION" \
@@ -473,19 +570,17 @@ echo "BigLake Parquet table created."
 
 
 # ==========================================================
-# 16. CREATE BIGLAKE AVRO EXTERNAL TABLE
+# 19. CREATE BIGLAKE AVRO EXTERNAL TABLE
 # ==========================================================
 
 echo "Creating BigLake Avro external table..."
 
-# AVRO_SQL = Variable containing the Avro table creation SQL.
+# Store the SQL statement for creating the Avro external table.
 #
-# The structure is similar to the Parquet table.
-# The important difference is:
-# format = 'AVRO'
+# format = 'AVRO':
+# Tells BigQuery to interpret the source file as Avro.
 #
-# This tells BigQuery to interpret the GCS source file as Avro.
-
+# The connection provides delegated access to the GCS bucket.
 AVRO_SQL="
 CREATE OR REPLACE EXTERNAL TABLE
 \`$PROJECT_ID.$RAW_DATASET.$AVRO_TABLE\`
@@ -499,7 +594,7 @@ OPTIONS (
 );
 "
 
-# Execute the Avro BigLake table creation query.
+# Execute the Avro table creation query.
 bq query \
     --project_id="$PROJECT_ID" \
     --location="$REGION" \
@@ -510,93 +605,100 @@ echo "BigLake Avro table created."
 
 
 # ==========================================================
-# 17. VERIFY BIGLAKE PARQUET TABLE
+# 20. VERIFY BIGLAKE PARQUET TABLE
 # ==========================================================
 
 echo "=========================================="
 echo "Verifying BigLake Parquet table..."
 echo "=========================================="
 
-# bq show = Display table information.
-# "$PROJECT_ID:$RAW_DATASET.$PARQUET_TABLE"
-# = Project, dataset and table identifier.
-#
-# --format=prettyjson = Display detailed table metadata.
-
+# Display the Parquet table schema and metadata.
 bq show \
     --format=prettyjson \
     "$PROJECT_ID:$RAW_DATASET.$PARQUET_TABLE"
 
 
 # ==========================================================
-# 18. VERIFY BIGLAKE AVRO TABLE
+# 21. VERIFY BIGLAKE AVRO TABLE
 # ==========================================================
 
 echo "=========================================="
 echo "Verifying BigLake Avro table..."
 echo "=========================================="
 
-# Display details of the Avro external table.
-
+# Display the Avro table schema and metadata.
 bq show \
     --format=prettyjson \
     "$PROJECT_ID:$RAW_DATASET.$AVRO_TABLE"
 
 
 # ==========================================================
-# 19. TEST BIGLAKE PARQUET TABLE
+# 22. TEST BIGLAKE PARQUET TABLE
 # ==========================================================
 
 echo "Testing Parquet external table..."
 
-# SELECT = Retrieve data.
-# * = Select all columns.
-# LIMIT 5 = Return at most five rows.
+# SELECT * = Retrieve all available columns.
+# LIMIT 5 = Return at most five records.
 #
-# This verifies that BigQuery can read the Parquet file
-# through the BigLake connection.
-
+# This query verifies that BigQuery can read the Parquet
+# file through the BigLake connection.
 bq query \
     --project_id="$PROJECT_ID" \
     --location="$REGION" \
     --use_legacy_sql=false \
     "SELECT * FROM \`$PROJECT_ID.$RAW_DATASET.$PARQUET_TABLE\` LIMIT 5;"
 
+echo "Parquet table query completed."
+
 
 # ==========================================================
-# 20. TEST BIGLAKE AVRO TABLE
+# 23. TEST BIGLAKE AVRO TABLE
 # ==========================================================
 
 echo "Testing Avro external table..."
 
 # Test whether BigQuery can read records from the Avro file.
-
 bq query \
     --project_id="$PROJECT_ID" \
     --location="$REGION" \
     --use_legacy_sql=false \
     "SELECT * FROM \`$PROJECT_ID.$RAW_DATASET.$AVRO_TABLE\` LIMIT 5;"
 
+echo "Avro table query completed."
+
 
 # ==========================================================
-# 21. COMPLETION MESSAGE
+# 24. COMPLETION MESSAGE
 # ==========================================================
 
 echo "=========================================="
 echo "BIGLAKE INTEGRATION COMPLETED SUCCESSFULLY"
 echo "=========================================="
 
-echo "BigQuery Connection:"
-echo "$CONNECTION_FULL_NAME"
+# Display the GCP project.
+echo "GCP Project: $PROJECT_ID"
 
+# Display the BigQuery connection.
+echo "BigQuery Connection: $CONNECTION_FULL_NAME"
+
+# Display the connection service account.
+echo "Connection Service Account: $CONNECTION_SERVICE_ACCOUNT"
+
+# Display the Parquet table.
 echo "BigLake Parquet Table:"
 echo "$PROJECT_ID.$RAW_DATASET.$PARQUET_TABLE"
 
+# Display the Avro table.
 echo "BigLake Avro Table:"
 echo "$PROJECT_ID.$RAW_DATASET.$AVRO_TABLE"
 
-echo "GCS Bucket:"
-echo "$GCS_URI"
+# Display the GCS bucket.
+echo "GCS Bucket: $GCS_URI"
+
+# Display the source file locations.
+echo "Parquet File: $PARQUET_URI"
+echo "Avro File: $AVRO_URI"
 
 echo "=========================================="
 echo "BigLake setup and verification completed."

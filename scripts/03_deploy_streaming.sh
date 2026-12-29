@@ -1,415 +1,693 @@
 
 #!/bin/bash
 
+# ============================================================
+# FILE: scripts/03_deploy_streaming.sh
+# PROJECT: GCP Cloud-Native Data Platform
+#
 # PURPOSE:
-# This script deploys the streaming ingestion application and starts
-# the Apache Beam streaming pipeline on Google Cloud Dataflow.
+# 1. Verify GCP authentication and project configuration.
+# 2. Verify Cloud Storage and BigQuery resources.
+# 3. Create or verify the Pub/Sub Avro schema.
+# 4. Create or verify the schema-bound Pub/Sub topic.
+# 5. Create or verify the Pub/Sub subscription.
+# 6. Create or verify the Artifact Registry repository.
+# 7. Build and push the Cloud Run Docker image.
+# 8. Deploy the Cloud Run ingestion API.
+# 9. Start the Apache Beam streaming pipeline on Dataflow.
+#
+# ARCHITECTURE:
+#
+# Local Producer
+#       |
+#       v
+# Cloud Run FastAPI
+#       |
+#       v
+# Pub/Sub Schema
+#       |
+#       v
+# Schema-bound Topic
+#       |
+#       v
+# Subscription
+#       |
+#       v
+# Apache Beam / Dataflow
+#       |
+#       +-------------------+
+#       |                   |
+#       v                   v
+# BigQuery Staging     BigQuery Error Table
+#
+# IMPORTANT:
+# This script deploys billable GCP resources.
+# Review the configuration before executing it.
+# ============================================================
 
-# Stop the script if a command fails.
+
+# ============================================================
+# 1. ENABLE SCRIPT SAFETY SETTINGS
+# ============================================================
+
+# Stop when a command fails.
+# -E allows the ERR trap to be inherited by functions.
+# -u stops the script when an undefined variable is used.
+# -o pipefail makes a pipeline fail if any command fails.
 set -Eeuo pipefail
 
-# Display an error message if an unexpected command fails.
-trap 'echo "ERROR: Script failed near line $LINENO. Check the command above."' ERR
+# Display useful information if an unexpected command fails.
+trap 'STATUS=$?; echo "ERROR: Script failed near line $LINENO."; echo "Failed command: $BASH_COMMAND"; exit "$STATUS"' ERR
 
 
 # ============================================================
-# 1. GCP CONFIGURATION
+# 2. RESOLVE PROJECT DIRECTORY
 # ============================================================
 
-# Store the GCP project ID.
+# Get the directory containing this script.
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+# Move two levels up:
+# scripts/03_deploy_streaming.sh -> project root.
+PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+
+# Change to the project root.
+cd "$PROJECT_ROOT"
+
+echo "Project directory: $PROJECT_ROOT"
+
+
+# ============================================================
+# 3. CONFIGURE GOOGLE CLOUD AUTHENTICATION
+# ============================================================
+
+# Your Google Cloud CLI authentication is stored in Windows.
+# WSL Bash uses a different HOME directory.
+# Therefore, point Bash to the existing Windows configuration.
+
+WINDOWS_GCLOUD_CONFIG="/mnt/c/Users/Ashish/AppData/Roaming/gcloud"
+
+if [[ -d "$WINDOWS_GCLOUD_CONFIG" ]]; then
+
+    export CLOUDSDK_CONFIG="$WINDOWS_GCLOUD_CONFIG"
+
+    echo "Using Windows Google Cloud authentication configuration."
+
+elif [[ -n "${CLOUDSDK_CONFIG:-}" ]]; then
+
+    echo "Using existing CLOUDSDK_CONFIG: $CLOUDSDK_CONFIG"
+
+else
+
+    echo "Using default Google Cloud CLI configuration."
+
+fi
+
+
+# ============================================================
+# 4. DEFINE GCP PROJECT CONFIGURATION
+# ============================================================
+
 PROJECT_ID="bigquery-practice-lab"
-
-# Store the GCP region used by Cloud Run, Artifact Registry and Dataflow.
 REGION="us-central1"
 
-# Store the existing Google Cloud Storage bucket name.
 BUCKET_NAME="bigquery-practice-lab-data-lake"
 
-# Store the Cloud Run service name.
+# Cloud Run configuration.
 SERVICE_NAME="orders-ingestion-api"
 
-# Store the Pub/Sub topic name.
+# Pub/Sub configuration.
 TOPIC_NAME="orders-stream-topic"
-
-# Store the Pub/Sub subscription name.
 SUBSCRIPTION_NAME="orders-stream-sub"
-
-# Store the Pub/Sub Avro schema ID.
 SCHEMA_NAME="orders-event-schema"
-
-# Store the local Avro schema definition file.
 SCHEMA_FILE="schemas/order_event.avsc"
 
-# Store the Artifact Registry repository name.
+# Artifact Registry configuration.
 REPOSITORY_NAME="orders-platform-repo"
-
-# Store the Docker image name.
 IMAGE_NAME="orders-ingestion-api"
 
-# Store the BigQuery dataset name.
+# Cloud Run application files.
+DOCKERFILE="src/cloud_run_producer/Dockerfile"
+CLOUD_RUN_MAIN="main.py"
+CLOUD_RUN_REQUIREMENTS="requirements-cloud-run.txt"
+
+# Dataflow configuration.
+PIPELINE_FILE="src/dataflow_pipeline/pipeline.py"
+DATAFLOW_REQUIREMENTS="requirements-dataflow.txt"
+
+# BigQuery configuration.
 DATASET_NAME="raw"
-
-# Store the BigQuery streaming staging table name.
 OUTPUT_TABLE="orders_stream_staging"
-
-# Store the BigQuery error table name.
 ERROR_TABLE="error_records"
 
-# Construct the complete BigQuery table identifiers.
+# Complete BigQuery table identifiers.
 BQ_OUTPUT_TABLE="$PROJECT_ID:$DATASET_NAME.$OUTPUT_TABLE"
 BQ_ERROR_TABLE="$PROJECT_ID:$DATASET_NAME.$ERROR_TABLE"
 
-# Display the beginning of the deployment process.
-echo "================================================"
-echo "Starting streaming deployment..."
-echo "================================================"
+# Cloud Storage temporary and staging locations.
+TEMP_LOCATION="gs://$BUCKET_NAME/dataflow/temp"
+STAGING_LOCATION="gs://$BUCKET_NAME/dataflow/staging"
+
+# Cloud Run public access setting.
+# true  = allow unauthenticated HTTP requests.
+# false = require authentication.
+#
+# Set to true only if public API access is intentional.
+ALLOW_UNAUTHENTICATED="true"
 
 
 # ============================================================
-# 2. CHECK REQUIRED LOCAL COMMANDS
+# 5. DISPLAY DEPLOYMENT CONFIGURATION
 # ============================================================
 
-# Check whether Google Cloud CLI is installed and accessible.
+echo ""
+echo "============================================================"
+echo "STARTING STREAMING DEPLOYMENT"
+echo "============================================================"
+
+echo "Project:             $PROJECT_ID"
+echo "Region:              $REGION"
+echo "Bucket:              $BUCKET_NAME"
+echo "Cloud Run service:   $SERVICE_NAME"
+echo "Pub/Sub topic:       $TOPIC_NAME"
+echo "Pub/Sub subscription:$SUBSCRIPTION_NAME"
+echo "Pub/Sub schema:      $SCHEMA_NAME"
+echo "BigQuery output:     $BQ_OUTPUT_TABLE"
+echo "BigQuery errors:     $BQ_ERROR_TABLE"
+
+
+# ============================================================
+# 6. VERIFY REQUIRED LOCAL COMMANDS
+# ============================================================
+
+# Check Google Cloud CLI.
 if ! command -v gcloud >/dev/null 2>&1; then
     echo "ERROR: Google Cloud CLI (gcloud) is not installed."
     exit 1
 fi
 
-# Check whether Docker is installed and accessible.
-if ! command -v docker >/dev/null 2>&1; then
-    echo "ERROR: Docker is not installed."
-    exit 1
-fi
-
-# Check whether Python is installed and accessible.
-if ! command -v python >/dev/null 2>&1; then
-    echo "ERROR: Python is not installed or not available in PATH."
-    exit 1
-fi
-
-# Check whether the BigQuery command-line tool is installed.
+# Check BigQuery CLI.
 if ! command -v bq >/dev/null 2>&1; then
     echo "ERROR: BigQuery CLI (bq) is not installed."
     exit 1
 fi
 
-# Display a message when all required commands are available.
+# Check Docker.
+if ! command -v docker >/dev/null 2>&1; then
+    echo "ERROR: Docker is not installed."
+    exit 1
+fi
+
+# Check Python.
+if ! command -v python >/dev/null 2>&1; then
+    echo "ERROR: Python is not available in PATH."
+    exit 1
+fi
+
+# Check date command.
+if ! command -v date >/dev/null 2>&1; then
+    echo "ERROR: date command is unavailable."
+    exit 1
+fi
+
 echo "All required local commands are available."
 
 
 # ============================================================
-# 3. CHECK REQUIRED LOCAL PROJECT FILES
+# 7. VERIFY LOCAL PROJECT FILES
 # ============================================================
 
-# Check whether the root dependency file exists.
-if [[ ! -f "requirements.txt" ]]; then
-    echo "ERROR: Root requirements.txt not found."
-    exit 1
-fi
+REQUIRED_FILES=(
+    "$CLOUD_RUN_MAIN"
+    "$DOCKERFILE"
+    "$CLOUD_RUN_REQUIREMENTS"
+    "$PIPELINE_FILE"
+    "$DATAFLOW_REQUIREMENTS"
+    "$SCHEMA_FILE"
+)
 
-# Check whether the Cloud Run application exists.
-if [[ ! -f "src/cloud_run_producer/main.py" ]]; then
-    echo "ERROR: Cloud Run main.py not found."
-    exit 1
-fi
+for FILE in "${REQUIRED_FILES[@]}"; do
 
-# Check whether the Cloud Run Dockerfile exists.
-if [[ ! -f "src/cloud_run_producer/Dockerfile" ]]; then
-    echo "ERROR: Cloud Run Dockerfile not found."
-    exit 1
-fi
+    if [[ ! -f "$FILE" ]]; then
+        echo "ERROR: Required project file not found: $FILE"
+        exit 1
+    fi
 
-# Check whether the Dataflow pipeline exists.
-if [[ ! -f "src/dataflow_pipeline/pipeline.py" ]]; then
-    echo "ERROR: Dataflow pipeline.py not found."
-    exit 1
-fi
+    echo "Verified: $FILE"
 
-# Check whether the Pub/Sub Avro schema file exists.
-if [[ ! -f "$SCHEMA_FILE" ]]; then
-    echo "ERROR: Pub/Sub Avro schema file not found: $SCHEMA_FILE"
-    exit 1
-fi
+done
 
-# Display a message when all required project files exist.
 echo "All required project files are available."
 
 
 # ============================================================
-# 4. CHECK GCP AUTHENTICATION AND PROJECT ACCESS
+# 8. VERIFY GOOGLE CLOUD AUTHENTICATION
 # ============================================================
 
-# Get the currently active Google Cloud authenticated account.
-ACTIVE_ACCOUNT=$(gcloud auth list --filter="status:ACTIVE" --format="value(account)")
+# Retrieve the active Google Cloud account.
+ACTIVE_ACCOUNT="$(
+    gcloud auth list \
+        --filter="status:ACTIVE" \
+        --format="value(account)"
+)"
 
-# Stop if no Google account is currently authenticated.
+# Check whether an account is authenticated.
 if [[ -z "$ACTIVE_ACCOUNT" ]]; then
-    echo "ERROR: No active GCP account found."
+    echo "ERROR: No active Google Cloud account found."
     echo "Run: gcloud auth login"
     exit 1
 fi
 
-# Verify that the authenticated account can access the GCP project.
-gcloud projects describe "$PROJECT_ID" >/dev/null
-
-# Set the active GCP project for subsequent commands.
-gcloud config set project "$PROJECT_ID"
-
-# Set the default Compute region.
-gcloud config set compute/region "$REGION"
-
-# Set the default Cloud Run region.
-gcloud config set run/region "$REGION"
-
-# Display the project configuration.
-echo "Active GCP account: $ACTIVE_ACCOUNT"
-echo "Active GCP project: $PROJECT_ID"
-echo "Active GCP region: $REGION"
-
-
-# ============================================================
-# 5. CHECK CLOUD STORAGE BUCKET
-# ============================================================
-
-# Verify that the existing Data Lake bucket is accessible.
-if ! gcloud storage buckets describe "gs://$BUCKET_NAME" --project="$PROJECT_ID" >/dev/null 2>&1; then
-    echo "ERROR: GCS bucket gs://$BUCKET_NAME does not exist or is inaccessible."
+# Verify that the account can generate an access token.
+if ! gcloud auth print-access-token >/dev/null 2>&1; then
+    echo "ERROR: Google Cloud authentication is not valid."
+    echo "Run: gcloud auth login"
     exit 1
 fi
 
-# Display a message when the bucket is available.
-echo "Cloud Storage bucket is available."
+echo "Google Cloud authentication verified."
 
 
 # ============================================================
-# 6. CHECK BIGQUERY DATASET AND TABLES
+# 9. VERIFY GCP PROJECT ACCESS AND CONFIGURATION
 # ============================================================
 
-# Verify that the raw BigQuery dataset exists.
-if ! bq --project_id="$PROJECT_ID" --location="$REGION" show --dataset "$PROJECT_ID:$DATASET_NAME" >/dev/null 2>&1; then
+# Verify that the authenticated account can access the project.
+gcloud projects describe "$PROJECT_ID" \
+    --project="$PROJECT_ID" \
+    >/dev/null
+
+# Configure the active project.
+gcloud config set project "$PROJECT_ID" --quiet
+
+# Configure the default Compute region.
+gcloud config set compute/region "$REGION" --quiet
+
+# Configure the default Cloud Run region.
+gcloud config set run/region "$REGION" --quiet
+
+# Verify the active project.
+ACTIVE_PROJECT="$(gcloud config get-value project 2>/dev/null)"
+
+if [[ "$ACTIVE_PROJECT" != "$PROJECT_ID" ]]; then
+    echo "ERROR: Active GCP project does not match the expected project."
+    exit 1
+fi
+
+echo "GCP project access verified."
+echo "Active account: $ACTIVE_ACCOUNT"
+echo "Active project: $ACTIVE_PROJECT"
+
+
+# ============================================================
+# 10. VERIFY CLOUD STORAGE BUCKET
+# ============================================================
+
+# Check whether the existing Data Lake bucket is accessible.
+if ! gcloud storage buckets describe \
+    "gs://$BUCKET_NAME" \
+    --project="$PROJECT_ID" \
+    >/dev/null 2>&1; then
+
+    echo "ERROR: GCS bucket does not exist or is inaccessible."
+    echo "Expected bucket: gs://$BUCKET_NAME"
+    exit 1
+
+fi
+
+echo "Cloud Storage bucket verified."
+
+
+# ============================================================
+# 11. VERIFY BIGQUERY DATASET AND TABLES
+# ============================================================
+
+# Verify the raw BigQuery dataset.
+if ! bq \
+    --project_id="$PROJECT_ID" \
+    --location="$REGION" \
+    show --dataset "$PROJECT_ID:$DATASET_NAME" \
+    >/dev/null 2>&1; then
+
     echo "ERROR: BigQuery dataset $DATASET_NAME does not exist."
-    echo "Run the BigQuery DDL setup before deploying streaming."
+    echo "Run the BigQuery DDL setup before deployment."
     exit 1
+
 fi
 
-# Verify that the streaming staging table exists.
-if ! bq --project_id="$PROJECT_ID" show "$BQ_OUTPUT_TABLE" >/dev/null 2>&1; then
-    echo "ERROR: BigQuery table $BQ_OUTPUT_TABLE does not exist."
+# Verify the streaming staging table.
+if ! bq \
+    --project_id="$PROJECT_ID" \
+    --location="$REGION" \
+    show "$BQ_OUTPUT_TABLE" \
+    >/dev/null 2>&1; then
+
+    echo "ERROR: BigQuery output table does not exist."
+    echo "Expected table: $BQ_OUTPUT_TABLE"
     exit 1
+
 fi
 
-# Verify that the error table exists.
-if ! bq --project_id="$PROJECT_ID" show "$BQ_ERROR_TABLE" >/dev/null 2>&1; then
-    echo "ERROR: BigQuery table $BQ_ERROR_TABLE does not exist."
+# Verify the error table.
+if ! bq \
+    --project_id="$PROJECT_ID" \
+    --location="$REGION" \
+    show "$BQ_ERROR_TABLE" \
+    >/dev/null 2>&1; then
+
+    echo "ERROR: BigQuery error table does not exist."
+    echo "Expected table: $BQ_ERROR_TABLE"
     exit 1
+
 fi
 
-# Display a message when the required BigQuery tables exist.
-echo "BigQuery dataset and streaming tables are available."
+echo "BigQuery dataset and tables verified."
 
 
 # ============================================================
-# 7. CREATE OR VERIFY PUB/SUB AVRO SCHEMA
+# 12. CREATE OR VERIFY PUB/SUB AVRO SCHEMA
 # ============================================================
 
-# Check whether the Pub/Sub schema already exists.
-if ! gcloud pubsub schemas describe "$SCHEMA_NAME" --project="$PROJECT_ID" >/dev/null 2>&1; then
+# Check whether the Avro schema already exists.
+if ! gcloud pubsub schemas describe "$SCHEMA_NAME" \
+    --project="$PROJECT_ID" \
+    >/dev/null 2>&1; then
 
-    # Create an Avro schema using the local .avsc definition file.
+    echo "Creating Pub/Sub Avro schema..."
+
+    # Create the schema using the local Avro definition.
     gcloud pubsub schemas create "$SCHEMA_NAME" \
         --type=avro \
         --definition-file="$SCHEMA_FILE" \
         --project="$PROJECT_ID"
 
-    # Display a message after schema creation.
     echo "Pub/Sub Avro schema created."
 
 else
 
-    # Display a message when the schema already exists.
     echo "Pub/Sub Avro schema already exists."
 
-    # Note that an existing schema is not automatically replaced.
-    echo "Check that the existing schema definition matches $SCHEMA_FILE."
+    # An existing schema is not automatically replaced.
+    # Its definition must be compared with the local file.
+    echo "IMPORTANT: Confirm that the existing schema definition matches:"
+    echo "$SCHEMA_FILE"
+
 fi
 
 
 # ============================================================
-# 8. CREATE OR VERIFY PUB/SUB TOPIC
+# 13. CREATE OR VERIFY PUB/SUB TOPIC
 # ============================================================
 
-# Check whether the Pub/Sub topic already exists.
-if ! gcloud pubsub topics describe "$TOPIC_NAME" --project="$PROJECT_ID" >/dev/null 2>&1; then
+# Check whether the topic already exists.
+if ! gcloud pubsub topics describe "$TOPIC_NAME" \
+    --project="$PROJECT_ID" \
+    >/dev/null 2>&1; then
 
-    # Create the topic and attach the Avro schema using JSON encoding.
+    echo "Creating schema-bound Pub/Sub topic..."
+
+    # Create the topic and attach the Avro schema.
+    # JSON encoding means publishers send JSON-formatted messages.
     gcloud pubsub topics create "$TOPIC_NAME" \
         --schema="$SCHEMA_NAME" \
         --message-encoding=JSON \
         --project="$PROJECT_ID"
 
-    # Display a message after topic creation.
-    echo "Schema-bound Pub/Sub topic created."
+    echo "Pub/Sub topic created."
 
 else
 
+    echo "Pub/Sub topic already exists."
+
     # Retrieve the schema attached to the existing topic.
-    TOPIC_SCHEMA=$(gcloud pubsub topics describe "$TOPIC_NAME" --project="$PROJECT_ID" --format="value(schemaSettings.schema)")
+    TOPIC_SCHEMA="$(
+        gcloud pubsub topics describe "$TOPIC_NAME" \
+            --project="$PROJECT_ID" \
+            --format="value(schemaSettings.schema)"
+    )"
 
-    # Verify that the existing topic is attached to the expected schema.
+    # Verify the expected schema is attached.
     if [[ "$TOPIC_SCHEMA" != *"/schemas/$SCHEMA_NAME" ]]; then
-        echo "ERROR: Existing Pub/Sub topic is not attached to $SCHEMA_NAME."
-        echo "Review the existing topic configuration before continuing."
+
+        echo "ERROR: Existing topic is not attached to $SCHEMA_NAME."
+        echo "Existing schema: $TOPIC_SCHEMA"
         exit 1
+
     fi
 
-    # Retrieve the message encoding configured on the existing topic.
-    TOPIC_ENCODING=$(gcloud pubsub topics describe "$TOPIC_NAME" --project="$PROJECT_ID" --format="value(schemaSettings.encoding)")
+    # Retrieve the configured message encoding.
+    TOPIC_ENCODING="$(
+        gcloud pubsub topics describe "$TOPIC_NAME" \
+            --project="$PROJECT_ID" \
+            --format="value(schemaSettings.encoding)"
+    )"
 
-    # Verify that the topic uses JSON message encoding.
+    # Verify JSON message encoding.
     if [[ "${TOPIC_ENCODING^^}" != "JSON" ]]; then
-        echo "ERROR: Existing Pub/Sub topic does not use JSON encoding."
+
+        echo "ERROR: Existing topic does not use JSON encoding."
+        echo "Existing encoding: $TOPIC_ENCODING"
         exit 1
+
     fi
 
-    # Display a message when the topic configuration is correct.
-    echo "Existing schema-bound Pub/Sub topic is correctly configured."
+    echo "Existing Pub/Sub topic configuration verified."
+
 fi
 
 
 # ============================================================
-# 9. CREATE OR VERIFY PUB/SUB SUBSCRIPTION
+# 14. CREATE OR VERIFY PUB/SUB SUBSCRIPTION
 # ============================================================
 
-# Check whether the Pub/Sub subscription already exists.
-if ! gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME" --project="$PROJECT_ID" >/dev/null 2>&1; then
+# Check whether the subscription already exists.
+if ! gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME" \
+    --project="$PROJECT_ID" \
+    >/dev/null 2>&1; then
 
-    # Create a subscription connected to the streaming topic.
+    echo "Creating Pub/Sub subscription..."
+
+    # Connect the subscription to the expected topic.
     gcloud pubsub subscriptions create "$SUBSCRIPTION_NAME" \
         --topic="$TOPIC_NAME" \
         --project="$PROJECT_ID"
 
-    # Display a message after subscription creation.
     echo "Pub/Sub subscription created."
 
 else
 
-    # Retrieve the topic associated with the existing subscription.
-    SUBSCRIPTION_TOPIC=$(gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME" --project="$PROJECT_ID" --format="value(topic)")
+    echo "Pub/Sub subscription already exists."
 
-    # Verify that the subscription is connected to the expected topic.
-    if [[ "$SUBSCRIPTION_TOPIC" != "projects/$PROJECT_ID/topics/$TOPIC_NAME" ]]; then
-        echo "ERROR: Existing subscription is connected to a different topic."
+    # Retrieve the topic connected to the subscription.
+    SUBSCRIPTION_TOPIC="$(
+        gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME" \
+            --project="$PROJECT_ID" \
+            --format="value(topic)"
+    )"
+
+    EXPECTED_TOPIC="projects/$PROJECT_ID/topics/$TOPIC_NAME"
+
+    # Verify the subscription is connected to the expected topic.
+    if [[ "$SUBSCRIPTION_TOPIC" != "$EXPECTED_TOPIC" ]]; then
+
+        echo "ERROR: Subscription is connected to another topic."
+        echo "Existing topic: $SUBSCRIPTION_TOPIC"
         exit 1
+
     fi
 
-    # Display a message when the subscription is correctly connected.
-    echo "Existing Pub/Sub subscription is correctly configured."
+    echo "Existing Pub/Sub subscription verified."
+
 fi
 
 
 # ============================================================
-# 10. CREATE ARTIFACT REGISTRY REPOSITORY
+# 15. CREATE OR VERIFY ARTIFACT REGISTRY REPOSITORY
 # ============================================================
 
-# Check whether the Docker repository already exists.
-if ! gcloud artifacts repositories describe "$REPOSITORY_NAME" --location="$REGION" --project="$PROJECT_ID" >/dev/null 2>&1; then
+# Check whether the Docker repository exists.
+if ! gcloud artifacts repositories describe "$REPOSITORY_NAME" \
+    --location="$REGION" \
+    --project="$PROJECT_ID" \
+    >/dev/null 2>&1; then
 
-    # Create a Docker-format repository in Artifact Registry.
+    echo "Creating Artifact Registry repository..."
+
+    # Create a Docker-format repository.
     gcloud artifacts repositories create "$REPOSITORY_NAME" \
         --repository-format=docker \
         --location="$REGION" \
-        --description="Repository for order ingestion API" \
+        --description="Repository for orders ingestion API" \
         --project="$PROJECT_ID"
 
-    # Display a message after repository creation.
     echo "Artifact Registry repository created."
 
 else
 
-    # Display a message when the repository already exists.
     echo "Artifact Registry repository already exists."
+
+    # Verify that the repository uses Docker format.
+    REPOSITORY_FORMAT="$(
+        gcloud artifacts repositories describe "$REPOSITORY_NAME" \
+            --location="$REGION" \
+            --project="$PROJECT_ID" \
+            --format="value(format)"
+    )"
+
+    if [[ "${REPOSITORY_FORMAT^^}" != "DOCKER" ]]; then
+        echo "ERROR: Artifact Registry repository is not Docker format."
+        exit 1
+    fi
+
+    echo "Artifact Registry Docker repository verified."
+
 fi
 
 
 # ============================================================
-# 11. CONFIGURE DOCKER AUTHENTICATION
+# 16. CONFIGURE DOCKER AUTHENTICATION
 # ============================================================
 
-# Configure Docker to authenticate with the regional Artifact Registry.
+# Configure Docker to authenticate with Artifact Registry.
 gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
 
 # Construct the complete Docker image URI.
 IMAGE_URI="$REGION-docker.pkg.dev/$PROJECT_ID/$REPOSITORY_NAME/$IMAGE_NAME:latest"
 
-# Display the Docker image location.
 echo "Docker image URI: $IMAGE_URI"
 
 
 # ============================================================
-# 12. BUILD CLOUD RUN DOCKER IMAGE
+# 17. VERIFY DOCKER ENGINE
 # ============================================================
 
-# Build the Docker image using the Cloud Run Dockerfile.
-# The final dot means the project root is the Docker build context.
-docker build -f src/cloud_run_producer/Dockerfile -t "$IMAGE_URI" .
+# Check whether Docker Engine is running.
+if ! docker info >/dev/null 2>&1; then
 
-# Display a message after the image is built.
+    echo "ERROR: Docker Engine is not running or accessible."
+    echo "Start Docker Desktop and try again."
+    exit 1
+
+fi
+
+echo "Docker Engine is available."
+
+
+# ============================================================
+# 18. BUILD CLOUD RUN DOCKER IMAGE
+# ============================================================
+
+echo ""
+echo "Building Cloud Run Docker image..."
+
+# Build the image using the project's Dockerfile.
+# The final dot specifies the project root as the build context.
+docker build \
+    --file "$DOCKERFILE" \
+    --tag "$IMAGE_URI" \
+    .
+
 echo "Docker image built successfully."
 
 
 # ============================================================
-# 13. PUSH IMAGE TO ARTIFACT REGISTRY
+# 19. PUSH IMAGE TO ARTIFACT REGISTRY
 # ============================================================
 
-# Upload the locally built Docker image to Artifact Registry.
+echo ""
+echo "Pushing Docker image to Artifact Registry..."
+
 docker push "$IMAGE_URI"
 
-# Display a message after the image upload.
-echo "Docker image pushed to Artifact Registry."
+echo "Docker image pushed successfully."
 
 
 # ============================================================
-# 14. DEPLOY CLOUD RUN INGESTION SERVICE
+# 20. DEPLOY CLOUD RUN INGESTION SERVICE
 # ============================================================
 
-# Deploy the FastAPI application as a managed Cloud Run service.
-gcloud run deploy "$SERVICE_NAME" \
-    --image="$IMAGE_URI" \
-    --region="$REGION" \
-    --project="$PROJECT_ID" \
-    --platform=managed \
-    --allow-unauthenticated \
-    --set-env-vars="GCP_PROJECT_ID=$PROJECT_ID,PUBSUB_TOPIC_ID=$TOPIC_NAME,ENABLE_PUBSUB=true" \
-    --max-instances=3
+echo ""
+echo "Deploying Cloud Run ingestion service..."
 
-# Display a message after Cloud Run deployment.
-echo "Cloud Run deployment command completed."
+# Prepare Cloud Run deployment arguments.
+CLOUD_RUN_ARGS=(
+    "$SERVICE_NAME"
+    "--image=$IMAGE_URI"
+    "--region=$REGION"
+    "--project=$PROJECT_ID"
+    "--platform=managed"
+    "--set-env-vars=GCP_PROJECT_ID=$PROJECT_ID,PUBSUB_TOPIC_ID=$TOPIC_NAME,ENABLE_PUBSUB=true"
+    "--max-instances=3"
+)
+
+# Configure public or authenticated access.
+if [[ "$ALLOW_UNAUTHENTICATED" == "true" ]]; then
+
+    CLOUD_RUN_ARGS+=("--allow-unauthenticated")
+
+else
+
+    CLOUD_RUN_ARGS+=("--no-allow-unauthenticated")
+
+fi
+
+# Deploy the Cloud Run service.
+gcloud run deploy "${CLOUD_RUN_ARGS[@]}"
+
+echo "Cloud Run deployment completed."
 
 
 # ============================================================
-# 15. GET CLOUD RUN SERVICE URL
+# 21. RETRIEVE CLOUD RUN SERVICE URL
 # ============================================================
 
-# Retrieve the URL of the deployed Cloud Run service.
-SERVICE_URL=$(gcloud run services describe "$SERVICE_NAME" --region="$REGION" --project="$PROJECT_ID" --format="value(status.url)")
+# Retrieve the deployed service URL.
+SERVICE_URL="$(
+    gcloud run services describe "$SERVICE_NAME" \
+        --region="$REGION" \
+        --project="$PROJECT_ID" \
+        --format="value(status.url)"
+)"
 
-# Display the Cloud Run service URL.
-echo "Cloud Run URL: $SERVICE_URL"
+if [[ -z "$SERVICE_URL" ]]; then
+
+    echo "ERROR: Could not retrieve the Cloud Run service URL."
+    exit 1
+
+fi
+
+echo "Cloud Run service URL: $SERVICE_URL"
 
 
 # ============================================================
-# 16. START DATAFLOW STREAMING PIPELINE
+# 22. GENERATE DATAFLOW JOB NAME
 # ============================================================
 
-# Generate a unique Dataflow job name using the current date and time.
-JOB_NAME="orders-streaming-pipeline-$(date +%Y%m%d-%H%M%S)"
+# Generate a unique job name using the current date and time.
+# The shorter name stays within Dataflow job-name length limits.
+JOB_NAME="orders-stream-$(date -u +%Y%m%d-%H%M%S)"
 
-# Display the Dataflow job name.
-echo "Starting Dataflow streaming pipeline: $JOB_NAME"
+echo "Dataflow job name: $JOB_NAME"
 
-# Launch the Apache Beam pipeline using the DataflowRunner.
-# The pipeline reads from Pub/Sub and writes to the BigQuery tables.
-python src/dataflow_pipeline/pipeline.py \
+
+# ============================================================
+# 23. START APACHE BEAM STREAMING PIPELINE
+# ============================================================
+
+echo ""
+echo "Submitting Apache Beam streaming pipeline to Dataflow..."
+
+# The pipeline:
+# 1. Reads messages from the Pub/Sub subscription.
+# 2. Parses and validates JSON messages.
+# 3. Applies business transformations.
+# 4. Identifies late-arriving records.
+# 5. Applies event-time windows.
+# 6. Deduplicates records within each window.
+# 7. Writes valid records to BigQuery staging.
+# 8. Writes invalid records to the BigQuery error table.
+
+python "$PIPELINE_FILE" \
     --mode cloud \
     --input_subscription="projects/$PROJECT_ID/subscriptions/$SUBSCRIPTION_NAME" \
     --output_table="$BQ_OUTPUT_TABLE" \
@@ -418,39 +696,39 @@ python src/dataflow_pipeline/pipeline.py \
     --project="$PROJECT_ID" \
     --region="$REGION" \
     --job_name="$JOB_NAME" \
-    --temp_location="gs://$BUCKET_NAME/dataflow/temp" \
-    --staging_location="gs://$BUCKET_NAME/dataflow/staging" \
-    --requirements_file="requirements.txt"
+    --temp_location="$TEMP_LOCATION" \
+    --staging_location="$STAGING_LOCATION" \
+    --requirements_file="$DATAFLOW_REQUIREMENTS"
 
-# This message appears if the Python pipeline command returns successfully.
-# A streaming Dataflow job may continue running after submission.
-echo "Dataflow pipeline launch command returned."
+echo "Dataflow pipeline submission command returned successfully."
 
 
 # ============================================================
-# 17. DISPLAY DEPLOYMENT INFORMATION
+# 24. DISPLAY FINAL DEPLOYMENT INFORMATION
 # ============================================================
 
-# Print a separator for easier reading.
-echo "================================================"
+echo ""
+echo "============================================================"
+echo "STREAMING DEPLOYMENT FINISHED"
+echo "============================================================"
 
-# Display the deployment information.
-echo "STREAMING DEPLOYMENT SCRIPT FINISHED"
-
-# Print the Cloud Run service URL.
-echo "Cloud Run URL: $SERVICE_URL"
-
-# Print the Pub/Sub schema name.
-echo "Pub/Sub Schema: $SCHEMA_NAME"
-
-# Print the Pub/Sub topic name.
-echo "Pub/Sub Topic: $TOPIC_NAME"
-
-# Print the Pub/Sub subscription name.
+echo "GCP Project:          $PROJECT_ID"
+echo "GCP Region:           $REGION"
+echo "Cloud Run Service:    $SERVICE_NAME"
+echo "Cloud Run URL:        $SERVICE_URL"
+echo "Pub/Sub Schema:       $SCHEMA_NAME"
+echo "Pub/Sub Topic:        $TOPIC_NAME"
 echo "Pub/Sub Subscription: $SUBSCRIPTION_NAME"
+echo "Dataflow Job:         $JOB_NAME"
+echo "BigQuery Output:      $BQ_OUTPUT_TABLE"
+echo "BigQuery Error Table: $BQ_ERROR_TABLE"
 
-# Print the Dataflow job name.
-echo "Dataflow Job: $JOB_NAME"
+echo ""
+echo "IMPORTANT:"
+echo "The Dataflow streaming job may continue running."
+echo "Check its status in the Google Cloud Dataflow console."
+echo "Remember to stop the job when testing is complete."
 
-# Print the final separator.
-echo "================================================"
+echo "============================================================"
+echo "STREAMING DEPLOYMENT SCRIPT COMPLETED"
+echo "============================================================"
