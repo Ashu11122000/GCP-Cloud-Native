@@ -415,7 +415,7 @@ if ! gcloud pubsub topics describe "$TOPIC_NAME" \
 
     echo "Pub/Sub topic created."
 
-else
+    if [[ "$TOPIC_SCHEMA" != *"/schemas/$SCHEMA_NAME" ]]; then
 
     echo "Pub/Sub topic already exists."
 
@@ -474,7 +474,7 @@ if ! gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME" \
 
     echo "Pub/Sub subscription created."
 
-else
+fi
 
     echo "Pub/Sub subscription already exists."
 
@@ -551,8 +551,9 @@ fi
 # Configure Docker to authenticate with Artifact Registry.
 gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
 
-# Construct the complete Docker image URI.
-IMAGE_URI="$REGION-docker.pkg.dev/$PROJECT_ID/$REPOSITORY_NAME/$IMAGE_NAME:latest"
+IMAGE_TAG="$(date -u +%Y%m%d%H%M%S)"
+
+IMAGE_URI="$REGION-docker.pkg.dev/$PROJECT_ID/$REPOSITORY_NAME/$IMAGE_NAME:$IMAGE_TAG"
 
 echo "Docker image URI: $IMAGE_URI"
 

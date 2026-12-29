@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ============================================================
-# FILE: 02_batch_ingestion.sh
+# FILE: 02_batch_load.sh
 # PROJECT: GCP Cloud-Native Data Platform
 #
 # PURPOSE:

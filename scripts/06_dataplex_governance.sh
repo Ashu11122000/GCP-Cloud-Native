@@ -1,107 +1,41 @@
 
 #!/bin/bash
 
-# ==========================================================
 # PURPOSE:
 # Configure Dataplex governance for the orders data platform.
-#
-# This script:
-# 1. Configures Google Cloud authentication.
-# 2. Enables the Dataplex API.
-# 3. Creates a Dataplex lake.
-# 4. Creates raw and curated zones.
-# 5. Registers the Cloud Storage bucket as a Dataplex asset.
-# 6. Registers raw, processed and reporting BigQuery datasets.
-# 7. Verifies the Dataplex resources.
-#
-# PROJECT:
-# bigquery-practice-lab
-#
-# REGION:
-# us-central1
-# ==========================================================
+# Reuse existing Dataplex resources wherever possible.
+# Avoid duplicate Cloud Storage and BigQuery resource attachments.
 
-
-# ==========================================================
-# 0. SCRIPT EXECUTION SETTINGS
-# ==========================================================
-
-# Stop execution when an eligible command fails.
-# -e = Exit when a command fails.
-# -E = Allow ERR trap inheritance in functions and subshells.
-# -u = Treat undefined variables as errors.
-# -o pipefail = Fail a pipeline if any command in it fails.
 set -Eeuo pipefail
 
-# Display the line number when an unexpected command fails.
-trap 'echo "ERROR: Script failed near line $LINENO. Check the command above."' ERR
+# Display the line number when a command fails.
+trap 'status=$?; echo "ERROR: Script failed near line $LINENO (exit code: $status). Check the command above."; exit "$status"' ERR
 
 
 # ==========================================================
 # 1. FIND PROJECT ROOT AND CONFIGURE AUTHENTICATION
 # ==========================================================
 
-# Find the directory containing this script.
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-
-# Move one directory above scripts/ to find the project root.
-PROJECT_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
-
-# Change the current working directory to the project root.
-cd "$PROJECT_ROOT"
-
-# Define the Windows Google Cloud configuration directory.
-WINDOWS_GCLOUD_CONFIG="/mnt/c/Users/Ashish/AppData/Roaming/gcloud"
-
-# Check whether the Windows Google Cloud configuration exists.
-if [[ -d "$WINDOWS_GCLOUD_CONFIG" ]]; then
-
-    # Use the existing Windows Google Cloud authentication.
-    export CLOUDSDK_CONFIG="$WINDOWS_GCLOUD_CONFIG"
-
-    echo "Using Windows Google Cloud authentication."
-
-else
-
-    # Use the default Google Cloud configuration.
-    echo "Using the default Google Cloud authentication."
-
-fi
-
-
-# ==========================================================
-# 2. GCP CONFIGURATION
-# ==========================================================
-
-# Store the Google Cloud project ID.
 PROJECT_ID="bigquery-practice-lab"
-
-# Store the GCP region.
 REGION="us-central1"
 
-# Store the Dataplex lake name.
-# A lake is a logical container that organizes data assets.
 LAKE_NAME="orders-governance-lake"
 
-# Store the raw zone name.
-# This zone contains incoming and unprocessed data.
 RAW_ZONE="raw-zone"
-
-# Store the curated zone name.
-# This zone contains processed and analytics-ready data.
 CURATED_ZONE="curated-zone"
 
-# Store the existing Cloud Storage bucket name.
 BUCKET_NAME="bigquery-practice-lab-data-lake"
 
-# Store the existing raw BigQuery dataset name.
 RAW_DATASET="raw"
-
-# Store the existing processed BigQuery dataset name.
 PROCESSED_DATASET="processed"
-
-# Store the existing reporting BigQuery dataset name.
 REPORTING_DATASET="reporting"
+
+# Preferred asset IDs.
+# Existing attachments will be discovered by resource name.
+GCS_ASSET_NAME="orders-gcs-lake"
+RAW_BQ_ASSET="orders-raw-bq"
+PROCESSED_BQ_ASSET="orders-processed-bq"
+REPORTING_BQ_ASSET="orders-reporting-bq"
 
 
 # ----------------------------------------------------------
@@ -127,7 +61,7 @@ REPORTING_BQ_ASSET_ID="orders-reporting-bq"
 # ==========================================================
 
 echo "=========================================="
-echo "Starting Dataplex Governance Setup"
+echo "STARTING DATAPLEX GOVERNANCE SETUP"
 echo "=========================================="
 
 echo "Project: $PROJECT_ID"
@@ -136,167 +70,132 @@ echo "Lake: $LAKE_NAME"
 
 
 # ==========================================================
-# 4. CHECK REQUIRED COMMAND-LINE TOOLS
+# 3. CHECK REQUIRED COMMAND-LINE TOOLS
 # ==========================================================
 
-# Check whether Google Cloud CLI is installed.
-if ! command -v gcloud >/dev/null 2>&1; then
+for COMMAND in gcloud bq python; do
 
-    echo "ERROR: Google Cloud CLI (gcloud) is not installed."
-    exit 1
+    if ! command -v "$COMMAND" >/dev/null 2>&1; then
+        echo "ERROR: Required command not found: $COMMAND"
+        exit 1
+    fi
 
-fi
+done
 
-# Check whether BigQuery CLI is installed.
-if ! command -v bq >/dev/null 2>&1; then
-
-    echo "ERROR: BigQuery CLI (bq) is not installed."
-    exit 1
-
-fi
-
-# Display a message when both commands are available.
 echo "Required command-line tools are available."
 
 
 # ==========================================================
-# 5. CHECK GCP AUTHENTICATION AND PROJECT ACCESS
+# 4. VERIFY GCP AUTHENTICATION
 # ==========================================================
 
-# Retrieve the currently active authenticated Google account.
-ACTIVE_ACCOUNT="$(gcloud auth list \
+ACTIVE_ACCOUNT=$(gcloud auth list \
     --filter="status:ACTIVE" \
-    --format="value(account)")"
+    --format="value(account)")
 
-# Check whether an active Google account exists.
 if [[ -z "$ACTIVE_ACCOUNT" ]]; then
-
-    echo "ERROR: No active GCP account found."
+    echo "ERROR: No active Google Cloud account found."
     echo "Run: gcloud auth login"
     exit 1
-
 fi
 
-# Verify that the authenticated account can access the project.
 gcloud projects describe "$PROJECT_ID" >/dev/null
 
-# Set the active GCP project.
-gcloud config set project "$PROJECT_ID" >/dev/null
+gcloud config set project "$PROJECT_ID"
 
-# Set the default Compute Engine region.
-gcloud config set compute/region "$REGION" >/dev/null
-
-# Display authentication details.
 echo "Authenticated account: $ACTIVE_ACCOUNT"
-echo "Active GCP project: $PROJECT_ID"
+echo "Project: $PROJECT_ID"
+echo "Region: $REGION"
 
 
 # ==========================================================
-# 6. VERIFY EXISTING CLOUD RESOURCES
+# 5. ENABLE DATAPLEX API
 # ==========================================================
 
-echo "Checking existing Cloud Storage and BigQuery resources..."
+echo "Checking Dataplex API..."
 
-# Verify that the Cloud Storage bucket exists.
-gcloud storage buckets describe "gs://$BUCKET_NAME" \
-    --project="$PROJECT_ID" >/dev/null
-
-# Verify that the raw BigQuery dataset exists.
-bq --project_id="$PROJECT_ID" \
-    --location="$REGION" \
-    show --dataset "$PROJECT_ID:$RAW_DATASET" >/dev/null
-
-# Verify that the processed BigQuery dataset exists.
-bq --project_id="$PROJECT_ID" \
-    --location="$REGION" \
-    show --dataset "$PROJECT_ID:$PROCESSED_DATASET" >/dev/null
-
-# Verify that the reporting BigQuery dataset exists.
-bq --project_id="$PROJECT_ID" \
-    --location="$REGION" \
-    show --dataset "$PROJECT_ID:$REPORTING_DATASET" >/dev/null
-
-# Display a message when the required resources are available.
-echo "Cloud Storage bucket and BigQuery datasets are available."
-
-
-# ==========================================================
-# 7. ENABLE DATAPLEX API
-# ==========================================================
-
-echo "Enabling Dataplex API..."
-
-# Enable the Dataplex API in the selected project.
-#
-# services = Manage Google Cloud APIs.
-# enable = Enable the specified API.
-# dataplex.googleapis.com = Dataplex API identifier.
-# --project = Specify the GCP project.
 gcloud services enable dataplex.googleapis.com \
     --project="$PROJECT_ID"
 
-# Display a message after enabling the API.
 echo "Dataplex API is enabled."
 
 
 # ==========================================================
-# 8. CREATE DATAPLEX LAKE
+# 6. VERIFY CLOUD STORAGE BUCKET
+# ==========================================================
+
+echo "Checking Cloud Storage bucket..."
+
+gcloud storage buckets describe "gs://$BUCKET_NAME" \
+    --project="$PROJECT_ID" >/dev/null
+
+echo "Cloud Storage bucket is available."
+
+
+# ==========================================================
+# 7. VERIFY BIGQUERY DATASETS
+# ==========================================================
+
+echo "Checking BigQuery datasets..."
+
+for DATASET in \
+    "$RAW_DATASET" \
+    "$PROCESSED_DATASET" \
+    "$REPORTING_DATASET"; do
+
+    bq --project_id="$PROJECT_ID" \
+        --location="$REGION" \
+        show --dataset "$PROJECT_ID:$DATASET" >/dev/null
+
+    echo "BigQuery dataset available: $DATASET"
+
+done
+
+
+# ==========================================================
+# 8. CREATE OR REUSE DATAPLEX LAKE
 # ==========================================================
 
 echo "Checking Dataplex lake..."
 
-# Check whether the Dataplex lake already exists.
-if ! gcloud dataplex lakes describe "$LAKE_NAME" \
+if gcloud dataplex lakes describe "$LAKE_NAME" \
     --location="$REGION" \
     --project="$PROJECT_ID" >/dev/null 2>&1; then
 
+    echo "Dataplex lake already exists: $LAKE_NAME"
+
+else
+
     echo "Creating Dataplex lake..."
 
-    # Create the Dataplex lake.
-    #
-    # lakes create = Create a new Dataplex lake.
-    # LAKE_NAME = Name of the lake.
-    # --location = Region where the lake is created.
-    # --display-name = Human-readable lake name.
-    # --description = Explain the lake's purpose.
-    # --project = GCP project.
     gcloud dataplex lakes create "$LAKE_NAME" \
         --location="$REGION" \
         --display-name="Orders Governance Lake" \
         --description="Dataplex lake for the orders data platform" \
         --project="$PROJECT_ID"
 
-else
-
-    # The lake already exists, so do not create it again.
-    echo "Dataplex lake already exists."
+    echo "Dataplex lake created."
 
 fi
 
 
 # ==========================================================
-# 9. CREATE RAW ZONE
+# 9. CREATE OR REUSE RAW ZONE
 # ==========================================================
 
 echo "Checking raw zone..."
 
-# Check whether the raw zone already exists.
-if ! gcloud dataplex zones describe "$RAW_ZONE" \
+if gcloud dataplex zones describe "$RAW_ZONE" \
     --lake="$LAKE_NAME" \
     --location="$REGION" \
     --project="$PROJECT_ID" >/dev/null 2>&1; then
 
+    echo "Raw zone already exists: $RAW_ZONE"
+
+else
+
     echo "Creating raw zone..."
 
-    # Create the raw zone inside the Dataplex lake.
-    #
-    # --lake = Parent Dataplex lake.
-    # --location = Region of the lake.
-    # --display-name = Human-readable zone name.
-    # --description = Purpose of the raw zone.
-    # --resource-location-type=SINGLE_REGION = Assets use a single region.
-    # --type=RAW = Identify this as a raw data zone.
-    # --discovery-enabled = Enable metadata discovery.
     gcloud dataplex zones create "$RAW_ZONE" \
         --lake="$LAKE_NAME" \
         --location="$REGION" \
@@ -307,32 +206,28 @@ if ! gcloud dataplex zones describe "$RAW_ZONE" \
         --discovery-enabled \
         --project="$PROJECT_ID"
 
-else
-
-    # The raw zone already exists.
-    echo "Raw zone already exists."
+    echo "Raw zone created."
 
 fi
 
 
 # ==========================================================
-# 10. CREATE CURATED ZONE
+# 10. CREATE OR REUSE CURATED ZONE
 # ==========================================================
 
 echo "Checking curated zone..."
 
-# Check whether the curated zone already exists.
-if ! gcloud dataplex zones describe "$CURATED_ZONE" \
+if gcloud dataplex zones describe "$CURATED_ZONE" \
     --lake="$LAKE_NAME" \
     --location="$REGION" \
     --project="$PROJECT_ID" >/dev/null 2>&1; then
 
+    echo "Curated zone already exists: $CURATED_ZONE"
+
+else
+
     echo "Creating curated zone..."
 
-    # Create the curated zone inside the Dataplex lake.
-    #
-    # --type=CURATED = Identify this as an analytics-ready data zone.
-    # Other options have the same meaning as in the raw zone.
     gcloud dataplex zones create "$CURATED_ZONE" \
         --lake="$LAKE_NAME" \
         --location="$REGION" \
@@ -343,186 +238,252 @@ if ! gcloud dataplex zones describe "$CURATED_ZONE" \
         --discovery-enabled \
         --project="$PROJECT_ID"
 
-else
-
-    # The curated zone already exists.
-    echo "Curated zone already exists."
+    echo "Curated zone created."
 
 fi
 
 
 # ==========================================================
-# 11. REGISTER CLOUD STORAGE BUCKET AS DATAPLEX ASSET
+# 11. FUNCTION TO FIND AN EXISTING RESOURCE ATTACHMENT
 # ==========================================================
 
-echo "Checking Cloud Storage Dataplex asset..."
+# Searches both zones for an existing resource.
+#
+# Cloud Storage:
+# resourceSpec.name = bucket name only
+#
+# BigQuery:
+# resourceSpec.name = full dataset resource name
+#
+# The function returns the actual existing asset ID.
 
-# Check whether the Cloud Storage asset already exists.
-if ! gcloud dataplex assets describe "$GCS_ASSET_ID" \
-    --lake="$LAKE_NAME" \
-    --zone="$RAW_ZONE" \
-    --location="$REGION" \
-    --project="$PROJECT_ID" >/dev/null 2>&1; then
+find_existing_asset() {
 
-    echo "Registering Cloud Storage bucket..."
+    local RESOURCE_NAME="$1"
+    local RESOURCE_TYPE="$2"
+    local ZONE_NAME
+    local ASSET_ID
 
-    # Register the existing Cloud Storage bucket as a Dataplex asset.
-    #
-    # ASSET_ID = Dataplex asset identifier.
-    # --resource-type=STORAGE_BUCKET = Resource is a Cloud Storage bucket.
-    # --resource-name = Full resource path of the bucket.
-    # --resource-read-access-mode=DIRECT = Access through storage APIs.
-    # --discovery-enabled = Enable metadata discovery.
-    gcloud dataplex assets create "$GCS_ASSET_ID" \
+    for ZONE_NAME in "$RAW_ZONE" "$CURATED_ZONE"; do
+
+        ASSET_ID=$(
+            gcloud dataplex assets list \
+                --lake="$LAKE_NAME" \
+                --zone="$ZONE_NAME" \
+                --location="$REGION" \
+                --project="$PROJECT_ID" \
+                --format=json |
+            python -c '
+import json
+import sys
+
+resource_name = sys.argv[1]
+resource_type = sys.argv[2]
+
+assets = json.load(sys.stdin)
+
+# Cloud Storage stores only the bucket name.
+if resource_type == "STORAGE_BUCKET":
+    expected_name = resource_name.rsplit("/", 1)[-1]
+else:
+    # BigQuery stores the complete dataset resource name.
+    expected_name = resource_name
+
+for asset in assets:
+
+    resource_spec = asset.get("resourceSpec", {})
+
+    attached_resource = resource_spec.get("name", "")
+    attached_type = resource_spec.get("type", "")
+
+    # Match both resource name and resource type.
+    if (
+        attached_resource == expected_name
+        and attached_type == resource_type
+    ):
+
+        full_name = asset.get("name", "")
+        asset_id = full_name.rsplit("/", 1)[-1]
+
+        print(asset_id)
+        break
+
+' "$RESOURCE_NAME" "$RESOURCE_TYPE"
+        )
+
+        if [[ -n "$ASSET_ID" ]]; then
+
+            echo "$ASSET_ID"
+            return 0
+
+        fi
+
+    done
+
+    return 0
+}
+
+
+# ==========================================================
+# 12. FUNCTION TO CREATE OR REUSE DATAPLEX ASSETS
+# ==========================================================
+
+# Arguments:
+# $1 = Preferred asset ID.
+# $2 = Zone name.
+# $3 = Resource type.
+# $4 = Full resource name.
+# $5 = Resource access mode.
+
+ensure_dataplex_asset() {
+
+    local PREFERRED_ASSET_ID="$1"
+    local ZONE_NAME="$2"
+    local RESOURCE_TYPE="$3"
+    local RESOURCE_NAME="$4"
+    local ACCESS_MODE="$5"
+
+    local EXISTING_ASSET_ID
+
+    echo "------------------------------------------"
+    echo "Checking resource: $RESOURCE_NAME"
+
+    # Search both zones for the actual resource attachment.
+    EXISTING_ASSET_ID=$(
+        find_existing_asset "$RESOURCE_NAME" "$RESOURCE_TYPE"
+    )
+
+    if [[ -n "$EXISTING_ASSET_ID" ]]; then
+
+        echo "Resource is already attached to Dataplex."
+        echo "Existing asset ID: $EXISTING_ASSET_ID"
+        echo "Reusing existing attachment."
+
+        return 0
+
+    fi
+
+    # Check whether the preferred asset ID already exists.
+    if gcloud dataplex assets describe "$PREFERRED_ASSET_ID" \
         --lake="$LAKE_NAME" \
-        --zone="$RAW_ZONE" \
+        --zone="$ZONE_NAME" \
         --location="$REGION" \
-        --resource-type=STORAGE_BUCKET \
-        --resource-name="projects/$PROJECT_ID/buckets/$BUCKET_NAME" \
-        --resource-read-access-mode=DIRECT \
+        --project="$PROJECT_ID" >/dev/null 2>&1; then
+
+        echo "Asset ID already exists: $PREFERRED_ASSET_ID"
+
+        echo "ERROR: Existing asset ID points to a different resource."
+        echo "No changes have been made to that asset."
+        echo "Inspect it before deciding how to proceed."
+
+        return 1
+
+    fi
+
+    # No matching attachment was found.
+    echo "No existing attachment found."
+    echo "Creating asset: $PREFERRED_ASSET_ID"
+
+    gcloud dataplex assets create "$PREFERRED_ASSET_ID" \
+        --lake="$LAKE_NAME" \
+        --zone="$ZONE_NAME" \
+        --location="$REGION" \
+        --resource-type="$RESOURCE_TYPE" \
+        --resource-name="$RESOURCE_NAME" \
+        --resource-read-access-mode="$ACCESS_MODE" \
         --discovery-enabled \
         --project="$PROJECT_ID"
 
-else
+    echo "Asset created successfully: $PREFERRED_ASSET_ID"
 
-    # The Cloud Storage asset already exists.
-    echo "Cloud Storage Dataplex asset already exists."
-
-fi
+}
 
 
 # ==========================================================
-# 12. REGISTER RAW BIGQUERY DATASET
-# ==========================================================
-
-echo "Checking raw BigQuery Dataplex asset..."
-
-# Check whether the raw BigQuery asset already exists.
-if ! gcloud dataplex assets describe "$RAW_BQ_ASSET_ID" \
-    --lake="$LAKE_NAME" \
-    --zone="$RAW_ZONE" \
-    --location="$REGION" \
-    --project="$PROJECT_ID" >/dev/null 2>&1; then
-
-    echo "Registering raw BigQuery dataset..."
-
-    # Register the raw BigQuery dataset in the raw zone.
-    #
-    # --resource-type=BIGQUERY_DATASET = Resource is a BigQuery dataset.
-    # --resource-name = Full resource path of the dataset.
-    # --resource-read-access-mode=MANAGED = Access through BigQuery APIs.
-    # --discovery-enabled = Enable metadata discovery.
-    gcloud dataplex assets create "$RAW_BQ_ASSET_ID" \
-        --lake="$LAKE_NAME" \
-        --zone="$RAW_ZONE" \
-        --location="$REGION" \
-        --resource-type=BIGQUERY_DATASET \
-        --resource-name="projects/$PROJECT_ID/datasets/$RAW_DATASET" \
-        --resource-read-access-mode=MANAGED \
-        --discovery-enabled \
-        --project="$PROJECT_ID"
-
-else
-
-    # The raw BigQuery asset already exists.
-    echo "Raw BigQuery Dataplex asset already exists."
-
-fi
-
-
-# ==========================================================
-# 13. REGISTER PROCESSED BIGQUERY DATASET
-# ==========================================================
-
-echo "Checking processed BigQuery Dataplex asset..."
-
-# Check whether the processed BigQuery asset already exists.
-if ! gcloud dataplex assets describe "$PROCESSED_BQ_ASSET_ID" \
-    --lake="$LAKE_NAME" \
-    --zone="$CURATED_ZONE" \
-    --location="$REGION" \
-    --project="$PROJECT_ID" >/dev/null 2>&1; then
-
-    echo "Registering processed BigQuery dataset..."
-
-    # Register the processed BigQuery dataset in the curated zone.
-    gcloud dataplex assets create "$PROCESSED_BQ_ASSET_ID" \
-        --lake="$LAKE_NAME" \
-        --zone="$CURATED_ZONE" \
-        --location="$REGION" \
-        --resource-type=BIGQUERY_DATASET \
-        --resource-name="projects/$PROJECT_ID/datasets/$PROCESSED_DATASET" \
-        --resource-read-access-mode=MANAGED \
-        --discovery-enabled \
-        --project="$PROJECT_ID"
-
-else
-
-    # The processed BigQuery asset already exists.
-    echo "Processed BigQuery Dataplex asset already exists."
-
-fi
-
-
-# ==========================================================
-# 14. REGISTER REPORTING BIGQUERY DATASET
-# ==========================================================
-
-echo "Checking reporting BigQuery Dataplex asset..."
-
-# Check whether the reporting BigQuery asset already exists.
-if ! gcloud dataplex assets describe "$REPORTING_BQ_ASSET_ID" \
-    --lake="$LAKE_NAME" \
-    --zone="$CURATED_ZONE" \
-    --location="$REGION" \
-    --project="$PROJECT_ID" >/dev/null 2>&1; then
-
-    echo "Registering reporting BigQuery dataset..."
-
-    # Register the reporting BigQuery dataset in the curated zone.
-    #
-    # Reporting contains analytics-ready data and reporting views.
-    gcloud dataplex assets create "$REPORTING_BQ_ASSET_ID" \
-        --lake="$LAKE_NAME" \
-        --zone="$CURATED_ZONE" \
-        --location="$REGION" \
-        --resource-type=BIGQUERY_DATASET \
-        --resource-name="projects/$PROJECT_ID/datasets/$REPORTING_DATASET" \
-        --resource-read-access-mode=MANAGED \
-        --discovery-enabled \
-        --project="$PROJECT_ID"
-
-else
-
-    # The reporting BigQuery asset already exists.
-    echo "Reporting BigQuery Dataplex asset already exists."
-
-fi
-
-
-# ==========================================================
-# 15. VERIFY DATAPLEX LAKE
+# 13. REGISTER OR REUSE CLOUD STORAGE ASSET
 # ==========================================================
 
 echo "=========================================="
-echo "Verifying Dataplex lake..."
+echo "REGISTERING CLOUD STORAGE ASSET"
 echo "=========================================="
 
-# Display the details of the Dataplex lake.
+ensure_dataplex_asset \
+    "$GCS_ASSET_NAME" \
+    "$RAW_ZONE" \
+    "STORAGE_BUCKET" \
+    "projects/$PROJECT_ID/buckets/$BUCKET_NAME" \
+    "DIRECT"
+
+
+# ==========================================================
+# 14. REGISTER OR REUSE RAW BIGQUERY DATASET
+# ==========================================================
+
+echo "=========================================="
+echo "REGISTERING RAW BIGQUERY ASSET"
+echo "=========================================="
+
+ensure_dataplex_asset \
+    "$RAW_BQ_ASSET" \
+    "$RAW_ZONE" \
+    "BIGQUERY_DATASET" \
+    "projects/$PROJECT_ID/datasets/$RAW_DATASET" \
+    "MANAGED"
+
+
+# ==========================================================
+# 15. REGISTER OR REUSE PROCESSED BIGQUERY DATASET
+# ==========================================================
+
+echo "=========================================="
+echo "REGISTERING PROCESSED BIGQUERY ASSET"
+echo "=========================================="
+
+ensure_dataplex_asset \
+    "$PROCESSED_BQ_ASSET" \
+    "$CURATED_ZONE" \
+    "BIGQUERY_DATASET" \
+    "projects/$PROJECT_ID/datasets/$PROCESSED_DATASET" \
+    "MANAGED"
+
+
+# ==========================================================
+# 16. REGISTER OR REUSE REPORTING BIGQUERY DATASET
+# ==========================================================
+
+echo "=========================================="
+echo "REGISTERING REPORTING BIGQUERY ASSET"
+echo "=========================================="
+
+ensure_dataplex_asset \
+    "$REPORTING_BQ_ASSET" \
+    "$CURATED_ZONE" \
+    "BIGQUERY_DATASET" \
+    "projects/$PROJECT_ID/datasets/$REPORTING_DATASET" \
+    "MANAGED"
+
+
+# ==========================================================
+# 17. VERIFY DATAPLEX LAKE
+# ==========================================================
+
+echo "=========================================="
+echo "VERIFYING DATAPLEX LAKE"
+echo "=========================================="
+
 gcloud dataplex lakes describe "$LAKE_NAME" \
     --location="$REGION" \
     --project="$PROJECT_ID"
 
 
 # ==========================================================
-# 16. VERIFY DATAPLEX ZONES
+# 18. VERIFY DATAPLEX ZONES
 # ==========================================================
 
 echo "=========================================="
-echo "Listing Dataplex zones..."
+echo "VERIFYING DATAPLEX ZONES"
 echo "=========================================="
 
-# List all zones belonging to the Dataplex lake.
 gcloud dataplex zones list \
     --lake="$LAKE_NAME" \
     --location="$REGION" \
@@ -530,14 +491,13 @@ gcloud dataplex zones list \
 
 
 # ==========================================================
-# 17. VERIFY RAW ZONE ASSETS
+# 19. VERIFY RAW ZONE ASSETS
 # ==========================================================
 
 echo "=========================================="
-echo "Listing raw zone assets..."
+echo "VERIFYING RAW ZONE ASSETS"
 echo "=========================================="
 
-# Display all assets registered inside the raw zone.
 gcloud dataplex assets list \
     --lake="$LAKE_NAME" \
     --zone="$RAW_ZONE" \
@@ -546,14 +506,13 @@ gcloud dataplex assets list \
 
 
 # ==========================================================
-# 18. VERIFY CURATED ZONE ASSETS
+# 20. VERIFY CURATED ZONE ASSETS
 # ==========================================================
 
 echo "=========================================="
-echo "Listing curated zone assets..."
+echo "VERIFYING CURATED ZONE ASSETS"
 echo "=========================================="
 
-# Display all assets registered inside the curated zone.
 gcloud dataplex assets list \
     --lake="$LAKE_NAME" \
     --zone="$CURATED_ZONE" \
@@ -562,39 +521,26 @@ gcloud dataplex assets list \
 
 
 # ==========================================================
-# 19. COMPLETION MESSAGE
+# 21. COMPLETION MESSAGE
 # ==========================================================
 
 echo "=========================================="
 echo "DATAPLEX GOVERNANCE SETUP COMPLETED"
 echo "=========================================="
 
-# Display the GCP project.
 echo "Project: $PROJECT_ID"
+echo "Region: $REGION"
+echo "Lake: $LAKE_NAME"
 
-# Display the Dataplex lake.
-echo "Dataplex lake: $LAKE_NAME"
-
-# Display the raw zone.
 echo "Raw zone: $RAW_ZONE"
-
-# Display the curated zone.
 echo "Curated zone: $CURATED_ZONE"
 
-# Display the Cloud Storage bucket.
-echo "Cloud Storage bucket: gs://$BUCKET_NAME"
+echo "Cloud Storage bucket: $BUCKET_NAME"
 
-# Display the raw BigQuery dataset.
-echo "Raw BigQuery dataset: $RAW_DATASET"
-
-# Display the processed BigQuery dataset.
-echo "Processed BigQuery dataset: $PROCESSED_DATASET"
-
-# Display the reporting BigQuery dataset.
-echo "Reporting BigQuery dataset: $REPORTING_DATASET"
+echo "Raw dataset: $RAW_DATASET"
+echo "Processed dataset: $PROCESSED_DATASET"
+echo "Reporting dataset: $REPORTING_DATASET"
 
 echo "=========================================="
-echo "Dataplex governance verification finished."
+echo "SCRIPT FINISHED SUCCESSFULLY"
 echo "=========================================="
-
-# End of the Bash script.

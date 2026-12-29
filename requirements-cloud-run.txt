@@ -1,0 +1,9 @@
+
+# FastAPI framework for the Cloud Run ingestion API.
+fastapi==0.166.0
+
+# ASGI server used to run the FastAPI application.
+uvicorn==0.56.0
+
+# Google Cloud Pub/Sub client used to publish incoming events.
+google-cloud-pubsub==2.44.0

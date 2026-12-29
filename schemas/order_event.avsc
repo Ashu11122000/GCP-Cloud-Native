@@ -1,0 +1,57 @@
+{
+  "type": "record",
+  "name": "OrderEvent",
+  "namespace": "com.gcpcloudnative.orders",
+
+  "doc": "Avro schema for streaming order events in the GCP Cloud-Native Data Platform.",
+
+  "fields": [
+    {
+      "name": "orderId",
+      "type": "string",
+      "doc": "Unique identifier of the order."
+    },
+
+    {
+      "name": "custEmail",
+      "type": "string",
+      "doc": "Customer email address associated with the order."
+    },
+
+    {
+      "name": "region",
+      "type": "string",
+      "doc": "Geographical sales region of the order."
+    },
+
+    {
+      "name": "productName",
+      "type": "string",
+      "doc": "Name of the ordered product."
+    },
+
+    {
+      "name": "quantity",
+      "type": "long",
+      "doc": "Number of product units ordered."
+    },
+
+    {
+      "name": "unitPrice",
+      "type": "double",
+      "doc": "Price of one product unit."
+    },
+
+    {
+      "name": "orderTs",
+      "type": "string",
+      "doc": "Order event timestamp in ISO 8601 format."
+    },
+
+    {
+      "name": "sourceFormat",
+      "type": "string",
+      "doc": "Identifies the source or serialization format of the event."
+    }
+  ]
+}
