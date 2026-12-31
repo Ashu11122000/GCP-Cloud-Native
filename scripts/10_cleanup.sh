@@ -1,187 +1,172 @@
+
 #!/bin/bash
 
-# ==========================================================
+# ============================================================
 # PURPOSE:
-# Clean up selected Google Cloud resources created for
-# the Cloud-Native Data Platform assignment.
+# Clean up GCP resources created for the Cloud-Native
+# Data Platform assignment.
 #
-# This script:
-# 1. Checks Google Cloud authentication and project.
-# 2. Stops active Dataflow jobs.
-# 3. Deletes the Cloud Run service.
-# 4. Deletes the Pub/Sub subscription.
-# 5. Deletes the Pub/Sub topic and schema.
-# 6. Deletes the Artifact Registry repository.
-# 7. Optionally deletes the GCS bucket and its contents.
+# PROJECT: bigquery-practice-lab
+# REGION:  us-central1
 #
-# IMPORTANT:
-# BigQuery datasets, Dataplex resources, and the BigLake
-# connection are intentionally retained.
-# ==========================================================
+# RESOURCES:
+# 1. Dataflow jobs
+# 2. Cloud Run
+# 3. Pub/Sub subscription, topic and schema
+# 4. Artifact Registry
+# 5. BigQuery datasets
+# 6. Dataplex assets, zones and lake
+# 7. Optional GCS bucket
+#
+# BigLake connection, IAM, APIs and service accounts
+# are intentionally retained.
+# ============================================================
 
 
-# ==========================================================
-# 1. BASH EXECUTION SETTINGS
-# ==========================================================
-
-# -E = Inherit ERR traps in functions and subshell contexts.
-# -e = Stop when an eligible command fails.
-# -u = Treat unset variables as errors.
-# -o pipefail = Fail a pipeline if any command in it fails.
+# ============================================================
+# 1. BASH SETTINGS
+# ============================================================
 
 set -Eeuo pipefail
 
-
-# Register an error handler.
-# $LINENO = Line number where the error occurred.
-trap 'echo "ERROR: Cleanup failed near line $LINENO. Check the command above."' ERR
+trap 'echo ""; echo "ERROR: Cleanup failed near line $LINENO."; echo "Check the command above."' ERR
 
 
-# ==========================================================
+# ============================================================
 # 2. PROJECT CONFIGURATION
-# ==========================================================
+# ============================================================
 
 PROJECT_ID="bigquery-practice-lab"
-
 REGION="us-central1"
 
 SERVICE_NAME="orders-ingestion-api"
 
 TOPIC_NAME="orders-stream-topic"
-
 SUBSCRIPTION_NAME="orders-stream-sub"
-
 SCHEMA_NAME="orders-event-schema"
 
 REPOSITORY_NAME="orders-platform-repo"
 
 BUCKET_NAME="bigquery-practice-lab-data-lake"
 
+LAKE_NAME="orders-governance-lake"
 
-# ==========================================================
-# 3. REUSE WINDOWS GCLOUD AUTHENTICATION
-# ==========================================================
+DATAPLEX_ZONES=(
+    "raw-zone"
+    "curated-zone"
+)
 
-# When this script runs through WSL or Git Bash on Windows,
-# try to reuse the Google Cloud configuration from Windows.
+BIGQUERY_DATASETS=(
+    "raw"
+    "processed"
+    "reporting"
+)
+
+
+# ============================================================
+# 3. REUSE WINDOWS GCLOUD CONFIGURATION
+# ============================================================
 
 WINDOWS_GCLOUD_CONFIG="/mnt/c/Users/Ashish/AppData/Roaming/gcloud"
 
 if [[ -d "$WINDOWS_GCLOUD_CONFIG" ]]; then
-
     export CLOUDSDK_CONFIG="$WINDOWS_GCLOUD_CONFIG"
-
 fi
 
 
-# ==========================================================
-# 4. STARTING CLEANUP MESSAGE
-# ==========================================================
+# ============================================================
+# 4. STARTUP
+# ============================================================
 
-echo "=========================================="
-echo "Starting GCP resource cleanup..."
-echo "=========================================="
+echo ""
+echo "=================================================="
+echo "       GCP RESOURCE CLEANUP STARTED"
+echo "=================================================="
 
 echo "Project: $PROJECT_ID"
 echo "Region:  $REGION"
 
 
-# ==========================================================
+# ============================================================
 # 5. CHECK REQUIRED COMMANDS
-# ==========================================================
+# ============================================================
 
-# command -v checks whether a command is available.
-# >/dev/null hides normal output.
-
-for COMMAND_NAME in gcloud; do
+for COMMAND_NAME in gcloud bq; do
 
     if ! command -v "$COMMAND_NAME" >/dev/null 2>&1; then
-
-        echo "ERROR: Required command '$COMMAND_NAME' was not found."
+        echo "ERROR: Required command '$COMMAND_NAME' not found."
         exit 1
-
     fi
 
 done
 
+echo "Required commands are available."
 
-# ==========================================================
-# 6. CHECK GOOGLE CLOUD AUTHENTICATION
-# ==========================================================
+
+# ============================================================
+# 6. CHECK AUTHENTICATION
+# ============================================================
 
 echo ""
 echo "Checking Google Cloud authentication..."
 
-# gcloud auth list identifies authenticated accounts.
-# --filter=status:ACTIVE selects the active account.
-# --format=value(account) returns only its email address.
-
-ACTIVE_ACCOUNT=$(gcloud auth list 
-    --filter="status:ACTIVE" 
-    --format="value(account)")
+ACTIVE_ACCOUNT=$(
+    gcloud auth list \
+        --filter="status:ACTIVE" \
+        --format="value(account)"
+)
 
 if [[ -z "$ACTIVE_ACCOUNT" ]]; then
-
-    echo "ERROR: No active Google Cloud account found."
-    echo "Please authenticate using gcloud auth login."
+    echo "ERROR: No active Google Cloud account."
+    echo "Run: gcloud auth login"
     exit 1
-
 fi
 
 echo "Authenticated account: $ACTIVE_ACCOUNT"
 
 
-# ==========================================================
-# 7. VERIFY PROJECT AND REQUEST CONFIRMATION
-# ==========================================================
+# ============================================================
+# 7. VERIFY PROJECT
+# ============================================================
 
 echo ""
-echo "Checking Google Cloud project..."
-
-# Verify that the configured project exists and is accessible.
+echo "Verifying Google Cloud project..."
 
 gcloud projects describe "$PROJECT_ID" >/dev/null
 
-# Display the project that will be affected.
-
-echo "Target project: $PROJECT_ID"
-
 echo ""
 echo "WARNING: This script will delete selected resources"
-echo "from the project shown above."
+echo "from project: $PROJECT_ID"
 
 read -r -p "Type the exact project ID to continue: " CONFIRM_PROJECT
 
 if [[ "$CONFIRM_PROJECT" != "$PROJECT_ID" ]]; then
-
-    echo "Project confirmation did not match."
-    echo "Cleanup cancelled. No resources were deleted."
+    echo "Project confirmation failed."
+    echo "Cleanup cancelled."
     exit 0
-
 fi
-
-
-# Set the active Google Cloud project.
 
 gcloud config set project "$PROJECT_ID" >/dev/null
 
-echo "Project configuration verified."
+echo "Project verified."
 
 
-# ==========================================================
-# 8. STOP ACTIVE DATAFLOW JOBS
-# ==========================================================
+# ============================================================
+# 8. DATAFLOW CLEANUP
+# ============================================================
 
 echo ""
-echo "Checking active Dataflow jobs..."
+echo "=================================================="
+echo "8. DATAFLOW CLEANUP"
+echo "=================================================="
 
-# List active Dataflow jobs and retrieve their IDs.
-
-JOB_IDS=$(gcloud dataflow jobs list 
-    --project="$PROJECT_ID" 
-    --region="$REGION" 
-    --status=active 
-    --format="value(id)")
+JOB_IDS=$(
+    gcloud dataflow jobs list \
+        --project="$PROJECT_ID" \
+        --region="$REGION" \
+        --status=active \
+        --format="value(id)"
+)
 
 if [[ -n "$JOB_IDS" ]]; then
 
@@ -189,10 +174,7 @@ if [[ -n "$JOB_IDS" ]]; then
 
         if [[ -n "$JOB_ID" ]]; then
 
-            echo "Stopping Dataflow job: $JOB_ID"
-
-            # Cancel requests termination of the Dataflow job.
-            # The job may take some time to reach a terminal state.
+            echo "Cancelling Dataflow job: $JOB_ID"
 
             gcloud dataflow jobs cancel "$JOB_ID" \
                 --project="$PROJECT_ID" \
@@ -205,24 +187,22 @@ if [[ -n "$JOB_IDS" ]]; then
     echo "Dataflow cancellation requests submitted."
 
 else
-
     echo "No active Dataflow jobs found."
-
 fi
 
 
-# ==========================================================
-# 9. DELETE CLOUD RUN SERVICE
-# ==========================================================
+# ============================================================
+# 9. CLOUD RUN CLEANUP
+# ============================================================
 
 echo ""
-echo "Checking Cloud Run service..."
+echo "=================================================="
+echo "9. CLOUD RUN CLEANUP"
+echo "=================================================="
 
-if gcloud run services describe "$SERVICE_NAME" 
-    --region="$REGION" 
+if gcloud run services describe "$SERVICE_NAME" \
+    --region="$REGION" \
     --project="$PROJECT_ID" >/dev/null 2>&1; then
-
-    echo "Cloud Run service found. Deleting..."
 
     gcloud run services delete "$SERVICE_NAME" \
         --region="$REGION" \
@@ -232,23 +212,21 @@ if gcloud run services describe "$SERVICE_NAME"
     echo "Cloud Run service deleted."
 
 else
-
     echo "Cloud Run service does not exist."
-
 fi
 
 
-# ==========================================================
-# 10. DELETE PUB/SUB SUBSCRIPTION
-# ==========================================================
+# ============================================================
+# 10. PUB/SUB SUBSCRIPTION CLEANUP
+# ============================================================
 
 echo ""
-echo "Checking Pub/Sub subscription..."
+echo "=================================================="
+echo "10. PUB/SUB SUBSCRIPTION CLEANUP"
+echo "=================================================="
 
-if gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME" 
+if gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME" \
     --project="$PROJECT_ID" >/dev/null 2>&1; then
-
-    echo "Pub/Sub subscription found. Deleting..."
 
     gcloud pubsub subscriptions delete "$SUBSCRIPTION_NAME" \
         --project="$PROJECT_ID" \
@@ -257,23 +235,21 @@ if gcloud pubsub subscriptions describe "$SUBSCRIPTION_NAME"
     echo "Pub/Sub subscription deleted."
 
 else
-
     echo "Pub/Sub subscription does not exist."
-
 fi
 
 
-# ==========================================================
-# 11. DELETE PUB/SUB TOPIC
-# ==========================================================
+# ============================================================
+# 11. PUB/SUB TOPIC CLEANUP
+# ============================================================
 
 echo ""
-echo "Checking Pub/Sub topic..."
+echo "=================================================="
+echo "11. PUB/SUB TOPIC CLEANUP"
+echo "=================================================="
 
-if gcloud pubsub topics describe "$TOPIC_NAME" 
+if gcloud pubsub topics describe "$TOPIC_NAME" \
     --project="$PROJECT_ID" >/dev/null 2>&1; then
-
-    echo "Pub/Sub topic found. Deleting..."
 
     gcloud pubsub topics delete "$TOPIC_NAME" \
         --project="$PROJECT_ID" \
@@ -282,23 +258,21 @@ if gcloud pubsub topics describe "$TOPIC_NAME"
     echo "Pub/Sub topic deleted."
 
 else
-
     echo "Pub/Sub topic does not exist."
-
 fi
 
 
-# ==========================================================
-# 12. DELETE PUB/SUB SCHEMA
-# ==========================================================
+# ============================================================
+# 12. PUB/SUB SCHEMA CLEANUP
+# ============================================================
 
 echo ""
-echo "Checking Pub/Sub schema..."
+echo "=================================================="
+echo "12. PUB/SUB SCHEMA CLEANUP"
+echo "=================================================="
 
-if gcloud pubsub schemas describe "$SCHEMA_NAME" 
+if gcloud pubsub schemas describe "$SCHEMA_NAME" \
     --project="$PROJECT_ID" >/dev/null 2>&1; then
-
-    echo "Pub/Sub schema found. Deleting..."
 
     gcloud pubsub schemas delete "$SCHEMA_NAME" \
         --project="$PROJECT_ID" \
@@ -307,26 +281,22 @@ if gcloud pubsub schemas describe "$SCHEMA_NAME"
     echo "Pub/Sub schema deleted."
 
 else
-
     echo "Pub/Sub schema does not exist."
-
 fi
 
 
-# ==========================================================
-# 13. DELETE ARTIFACT REGISTRY REPOSITORY
-# ==========================================================
+# ============================================================
+# 13. ARTIFACT REGISTRY CLEANUP
+# ============================================================
 
 echo ""
-echo "Checking Artifact Registry repository..."
+echo "=================================================="
+echo "13. ARTIFACT REGISTRY CLEANUP"
+echo "=================================================="
 
-if gcloud artifacts repositories describe "$REPOSITORY_NAME" 
-    --location="$REGION" 
+if gcloud artifacts repositories describe "$REPOSITORY_NAME" \
+    --location="$REGION" \
     --project="$PROJECT_ID" >/dev/null 2>&1; then
-
-    echo "Artifact Registry repository found. Deleting..."
-
-    # Deleting the repository also deletes its stored images.
 
     gcloud artifacts repositories delete "$REPOSITORY_NAME" \
         --location="$REGION" \
@@ -336,124 +306,325 @@ if gcloud artifacts repositories describe "$REPOSITORY_NAME"
     echo "Artifact Registry repository deleted."
 
 else
-
     echo "Artifact Registry repository does not exist."
-
 fi
 
 
-# ==========================================================
-# 14. OPTIONAL: DELETE CLOUD STORAGE BUCKET
-# ==========================================================
+# ============================================================
+# 14. BIGQUERY DATASET CLEANUP
+# ============================================================
 
 echo ""
-echo "=========================================="
-echo "OPTIONAL CLOUD STORAGE CLEANUP"
-echo "=========================================="
+echo "=================================================="
+echo "14. BIGQUERY CLEANUP"
+echo "=================================================="
+
+read -r -p "Delete raw, processed and reporting datasets and all their contents? (yes/no): " DELETE_BIGQUERY
+
+if [[ "$DELETE_BIGQUERY" == "yes" ]]; then
+
+    for DATASET_NAME in "${BIGQUERY_DATASETS[@]}"; do
+
+        echo ""
+        echo "Checking dataset: $DATASET_NAME"
+
+        if bq --project_id="$PROJECT_ID" \
+            show "$PROJECT_ID:$DATASET_NAME" >/dev/null 2>&1; then
+
+            bq --project_id="$PROJECT_ID" rm \
+                --recursive \
+                --force \
+                --dataset \
+                "$PROJECT_ID:$DATASET_NAME"
+
+            echo "Dataset deleted: $DATASET_NAME"
+
+        else
+            echo "Dataset does not exist: $DATASET_NAME"
+        fi
+
+    done
+
+else
+    echo "BigQuery datasets retained."
+fi
+
+
+# ============================================================
+# 15. DATAPLEX CLEANUP FUNCTION
+# ============================================================
+
+# This function:
+# 1. Lists assets inside a specified zone.
+# 2. Deletes each asset individually.
+#
+# We delete assets before deleting their parent zone.
+# Do not use --force: it is not supported by the
+# standard gcloud dataplex zones delete command.
+
+delete_dataplex_assets() {
+
+    local ZONE_NAME="$1"
+    local ASSET_NAMES
+
+    echo ""
+    echo "Checking assets in zone: $ZONE_NAME"
+
+    ASSET_NAMES=$(
+        gcloud dataplex assets list \
+            --location="$REGION" \
+            --lake="$LAKE_NAME" \
+            --zone="$ZONE_NAME" \
+            --project="$PROJECT_ID" \
+            --format="value(name)"
+    )
+
+    if [[ -z "$ASSET_NAMES" ]]; then
+
+        echo "No Dataplex assets found in $ZONE_NAME."
+        return 0
+
+    fi
+
+    while IFS= read -r ASSET_RESOURCE; do
+
+        if [[ -n "$ASSET_RESOURCE" ]]; then
+
+            # Extract the asset ID from its full resource name.
+
+            ASSET_ID="${ASSET_RESOURCE##*/}"
+
+            echo "Deleting Dataplex asset: $ASSET_ID"
+
+            gcloud dataplex assets delete "$ASSET_ID" \
+                --location="$REGION" \
+                --lake="$LAKE_NAME" \
+                --zone="$ZONE_NAME" \
+                --project="$PROJECT_ID" \
+                --quiet
+
+            echo "Asset deleted: $ASSET_ID"
+
+        fi
+
+    done <<< "$ASSET_NAMES"
+
+}
+
+
+# ============================================================
+# 16. DATAPLEX ASSET AND ZONE CLEANUP
+# ============================================================
+
+echo ""
+echo "=================================================="
+echo "16. DATAPLEX ASSET AND ZONE CLEANUP"
+echo "=================================================="
+
+read -r -p "Delete Dataplex assets and zones? (yes/no): " DELETE_DATAPLEX
+
+if [[ "$DELETE_DATAPLEX" == "yes" ]]; then
+
+    # First verify that the lake exists.
+
+    if gcloud dataplex lakes describe "$LAKE_NAME" \
+        --location="$REGION" \
+        --project="$PROJECT_ID" >/dev/null 2>&1; then
+
+        echo "Dataplex lake found: $LAKE_NAME"
+
+        # ----------------------------------------------------
+        # Delete assets and zones in dependency order.
+        # ----------------------------------------------------
+
+        for ZONE_NAME in "${DATAPLEX_ZONES[@]}"; do
+
+            echo ""
+            echo "Processing zone: $ZONE_NAME"
+
+            if gcloud dataplex zones describe "$ZONE_NAME" \
+                --location="$REGION" \
+                --lake="$LAKE_NAME" \
+                --project="$PROJECT_ID" >/dev/null 2>&1; then
+
+                # Delete all assets in this zone first.
+
+                delete_dataplex_assets "$ZONE_NAME"
+
+                # Now delete the empty zone.
+
+                echo "Deleting Dataplex zone: $ZONE_NAME"
+
+                gcloud dataplex zones delete "$ZONE_NAME" \
+                    --location="$REGION" \
+                    --lake="$LAKE_NAME" \
+                    --project="$PROJECT_ID" \
+                    --quiet
+
+                echo "Zone deleted: $ZONE_NAME"
+
+            else
+                echo "Zone does not exist: $ZONE_NAME"
+            fi
+
+        done
+
+    else
+        echo "Dataplex lake does not exist."
+    fi
+
+else
+    echo "Dataplex assets and zones retained."
+fi
+
+
+# ============================================================
+# 17. DATAPLEX LAKE CLEANUP
+# ============================================================
+
+echo ""
+echo "=================================================="
+echo "17. DATAPLEX LAKE CLEANUP"
+echo "=================================================="
+
+read -r -p "Delete the Dataplex lake? (yes/no): " DELETE_LAKE
+
+if [[ "$DELETE_LAKE" == "yes" ]]; then
+
+    if gcloud dataplex lakes describe "$LAKE_NAME" \
+        --location="$REGION" \
+        --project="$PROJECT_ID" >/dev/null 2>&1; then
+
+        # Check whether any zones are still present.
+
+        REMAINING_ZONES=$(
+            gcloud dataplex zones list \
+                --location="$REGION" \
+                --lake="$LAKE_NAME" \
+                --project="$PROJECT_ID" \
+                --format="value(name)"
+        )
+
+        if [[ -n "$REMAINING_ZONES" ]]; then
+
+            echo "WARNING: Dataplex zones still exist:"
+            echo "$REMAINING_ZONES"
+
+            echo "Lake deletion skipped."
+            echo "Resolve remaining nested resources first."
+
+        else
+
+            echo "Deleting Dataplex lake..."
+
+            gcloud dataplex lakes delete "$LAKE_NAME" \
+                --location="$REGION" \
+                --project="$PROJECT_ID" \
+                --quiet
+
+            echo "Dataplex lake deleted."
+
+        fi
+
+    else
+        echo "Dataplex lake does not exist."
+    fi
+
+else
+    echo "Dataplex lake retained."
+fi
+
+
+# ============================================================
+# 18. OPTIONAL GCS BUCKET CLEANUP
+# ============================================================
+
+echo ""
+echo "=================================================="
+echo "18. CLOUD STORAGE CLEANUP"
+echo "=================================================="
 
 echo "Bucket: gs://$BUCKET_NAME"
 
-echo "WARNING: Deleting this bucket removes its stored objects."
-echo "Make sure you no longer need the batch files or other data."
-
-read -r -p "Delete the GCS bucket and ALL its contents? (yes/no): " DELETE_BUCKET
-
-
-# Only the exact lowercase response "yes" enables deletion.
+read -r -p "Delete GCS bucket and all its contents? (yes/no): " DELETE_BUCKET
 
 if [[ "$DELETE_BUCKET" == "yes" ]]; then
 
-    echo ""
-    echo "Checking Cloud Storage bucket..."
-
     if gcloud storage buckets describe \
-        "gs://$BUCKET_NAME" >/dev/null 2>&1; then
+        "gs://$BUCKET_NAME" \
+        --project="$PROJECT_ID" >/dev/null 2>&1; then
 
-        echo "Bucket found."
-
-        # Request another confirmation before deleting its contents.
-
-        read -r -p "Confirm permanent bucket cleanup by typing DELETE: " CONFIRM_BUCKET
+        read -r -p "Type DELETE to confirm bucket deletion: " CONFIRM_BUCKET
 
         if [[ "$CONFIRM_BUCKET" == "DELETE" ]]; then
 
             echo "Deleting bucket contents..."
 
-            # --recursive = Remove objects under the bucket URI.
-            # This does not mean that retention or soft-delete
-            # settings are bypassed.
-
             gcloud storage rm \
                 --recursive \
                 "gs://$BUCKET_NAME/**"
 
-            echo "Deleting Cloud Storage bucket..."
+            echo "Deleting bucket..."
 
             gcloud storage buckets delete \
                 "gs://$BUCKET_NAME" \
+                --project="$PROJECT_ID" \
                 --quiet
 
-            echo "Cloud Storage bucket deletion requested."
+            echo "GCS bucket deletion requested."
 
         else
-
             echo "Bucket deletion cancelled."
-
         fi
 
     else
-
-        echo "Cloud Storage bucket does not exist."
-
+        echo "GCS bucket does not exist."
     fi
 
 else
-
-    echo "Cloud Storage bucket retained."
-
+    echo "GCS bucket retained."
 fi
 
 
-# ==========================================================
-# 15. RETAINED RESOURCES
-# ==========================================================
+# ============================================================
+# 19. CLEANUP SUMMARY
+# ============================================================
 
 echo ""
-echo "=========================================="
-echo "RETAINED GCP RESOURCES"
-echo "=========================================="
-
-echo "The following resources were intentionally retained:"
-echo "1. BigQuery datasets and tables."
-echo "2. Dataplex lake, zones, and assets."
-echo "3. BigLake Cloud Resource Connection."
-echo "4. Other resources not explicitly handled by this script."
-
-
-# ==========================================================
-# 16. CLEANUP COMPLETION
-# ==========================================================
+echo "=================================================="
+echo "          GCP CLEANUP PROCESS FINISHED"
+echo "=================================================="
 
 echo ""
-echo "=========================================="
-echo "GCP CLEANUP PROCESS COMPLETED"
-echo "=========================================="
-
-echo "Dataflow active jobs checked."
-echo "Cloud Run service checked."
-echo "Pub/Sub subscription checked."
-echo "Pub/Sub topic checked."
-echo "Pub/Sub schema checked."
-echo "Artifact Registry repository checked."
-echo "Cloud Storage bucket handled according to your choice."
-
-echo ""
-echo "NOTE:"
-echo "Dataflow cancellation requests may take time to complete."
-echo "Verify the resource status in Google Cloud Console."
-echo "BigQuery and Dataplex resources were retained."
+echo "Resources checked:"
+echo "1. Dataflow jobs"
+echo "2. Cloud Run service"
+echo "3. Pub/Sub subscription"
+echo "4. Pub/Sub topic"
+echo "5. Pub/Sub schema"
+echo "6. Artifact Registry repository"
+echo "7. BigQuery datasets"
+echo "8. Dataplex assets"
+echo "9. Dataplex zones"
+echo "10. Dataplex lake"
+echo "11. GCS bucket"
 
 echo ""
-echo "=========================================="
-echo "CLEANUP SCRIPT FINISHED"
-echo "=========================================="
+echo "Resources intentionally retained:"
+echo "- BigLake connection"
+echo "- IAM bindings"
+echo "- Service accounts"
+echo "- Enabled APIs"
+echo "- GCP project and billing account"
+
+echo ""
+echo "IMPORTANT:"
+echo "- Verify Dataflow jobs have stopped."
+echo "- Verify Dataplex resources in Cloud Console."
+echo "- GCS soft-delete retention may continue to incur charges."
+echo "- Other unlisted resources may still exist."
+
+echo ""
+echo "=================================================="
+echo "              CLEANUP SCRIPT ENDED"
+echo "=================================================="
